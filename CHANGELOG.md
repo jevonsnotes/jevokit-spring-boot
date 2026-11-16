@@ -4,6 +4,10 @@
 
 ## [未发布]
 
+### 修复
+
+- **同步 3.5.x 线 desHelper 三项修复（Feign 循环依赖根因 + 解环 + ready 语义）**：本线的 DesHelper 与 3.5.2.2 死锁修复同源，同样存在① implements ApplicationListener 接口身份引发 Feign 场景容器环（spring-cloud 子上下文事件传播→listener 检索连坐拉起业务权限拦截器依赖链）②构造注入拦截器成环边③ready 门闩名不副实三个问题。修复与 3.5.3.2/3.5.3.3 完全同源：回调改 @EventListener、拦截器 ObjectProvider 延迟解析（刷新完成事件时）、ready 挪至事件末尾最后落。跨线适配：jakarta→javax 注解、ObjectProvider 匿名实现补齐 Spring 5.x 抽象方法。回归：DesHelperCycleBreakTest 等生命周期/解环用例同步搬运，2.7.x 全仓 582 用例零失败
+
 ## [2.7.3.0] — 2026-10-14
 
 2.7 线首个版本：自 3.5.2.2 全功能降级至 Spring Boot 2.7.18（**2.7.3.0 ≙ 3.5.2.2 功能全集**），与 3.5 线并行维护。

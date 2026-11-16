@@ -38,18 +38,35 @@ import java.util.regex.Pattern;
  */
 @Slf4j
 @RequiredArgsConstructor
-public class DesHelper implements ApplicationListener<ContextRefreshedEvent> {
+/**
+ * <p><b>不要让本类实现 {@code ApplicationListener} 接口</b>（回调一律用 @EventListener 注解）：
+ * 实现接口会使本 bean 进入事件多播器的 listener 检索名单，Spring Cloud refreshEventListener
+ * 装配期触发该检索时连坐拉起权限拦截器的业务依赖链（拦截器→业务 service→Feign client→
+ * 又经同路径要拦截器），在 Feign 场景形成容器环（3.5.2.2 引入、3.5.3.3 修复，回归见
+ * feign-cycle 复现工程与 DesHelperCycleBreakTest）。@EventListener 注解方法注册的监听
+ * 不进该名单，回调语义完全相同。
+ */
+public class DesHelper {
     private final JevokitDesensitizationProperties properties;
-    private final SensitizationPowerInterceptor sensitizationPowerInterceptor;
-    /** 就绪标志：init()（@PostConstruct）发布，ContextClosedEvent 清理（与发布配对，见 onContextClosed）。
-     *  volatile——日志链路在 netty 等非容器线程上读取 */
+    /**
+     * 权限拦截器延迟解析源：构造期直注入会在容器里形成 desHelper →（业务拦截器 → 业务依赖
+     * 链）→ desHelper 的环，故持有 provider、待刷新完成（单例锁已释放）再解析发布。
+     */
+    private final org.springframework.beans.factory.ObjectProvider<SensitizationPowerInterceptor> sensitizationPowerInterceptorProvider;
+    /**
+     * 就绪门闩：<b>全部静态引用发布完成后</b>才置 true——即 {@link #onApplicationEvent(ContextRefreshedEvent)}
+     * 末尾最后落（实例与拦截器引用先发，门闩后落，与 onContextClosed 的清理写序互为镜像）。
+     * 语义 = "静态入口（desensitizeLog/desensitizeView/checkPower）可用"；init(@PostConstruct) 到刷新完成
+     * 之间的窗口按未就绪处理（fail-fast/fail-open/安全默认），容器刷新完成前不接流量，无实际影响。
+     * volatile——日志链路在 netty 等非容器线程上读取；ContextClosedEvent 清理（与发布配对）。
+     */
     private static volatile boolean ready;
     /** init() 提升的静态配置引用。volatile——非容器线程直读（DesUtil 日志链路），
-     *  且关闭清理（遗留 #2）后置空必须对读方可见 */
+     *  且关闭清理后置空必须对读方可见 */
     public static volatile JevokitDesensitizationProperties staticProperties;
     /** init() 提升的静态权限拦截器引用。volatile 同上（checkPower 由任意线程调用） */
     public static volatile SensitizationPowerInterceptor staticSensitizationPowerInterceptor;
-    /** init() 提升的静态实例：日志链路专用实例源（见 getInstance 的死锁防御注释） */
+    /** 刷新发布提升的静态实例：日志链路专用实例源（见 getInstance 的死锁防御注释） */
     private static volatile DesHelper staticInstance;
 
 //    /**
@@ -201,8 +218,8 @@ public class DesHelper implements ApplicationListener<ContextRefreshedEvent> {
      * <p>死锁防御（DEF-1）：本方法在日志链路（logback 过滤器）上被任意线程调用，绝不允许走
      * SpringUtil.getBean——上下文刷新期间 main 线程持单例锁创建 bean（如 redisson），此刻任何
      * 线程的 getBean 都会阻塞在单例锁上；若被阻塞者恰是 main 所等 future 的完成方（Redisson
-     * 连接回调打日志），即形成三方循环等待、JVM 永久挂起。故实例一律经 init() 静态提升获取，
-     * 日志路径对 Spring 容器零依赖（未发布时由调用方 fail-open 跳过）。
+     * 连接回调打日志），即形成三方循环等待、JVM 永久挂起。故实例一律经 ContextRefreshedEvent
+     * 静态提升获取，日志路径对 Spring 容器零依赖（未发布时由调用方 fail-open 跳过）。
      */
     private static DesHelper getInstance() {
         return staticInstance;
@@ -213,25 +230,30 @@ public class DesHelper implements ApplicationListener<ContextRefreshedEvent> {
         return staticProperties;
     }
 
-    /** 容器就绪回调：把配置/权限拦截器提升为静态引用并置 ready 标志（静态入口的前置条件）。
-     *  实例引用不在此发布——@PostConstruct 处 this 为裸实例且上下文仍在刷新（单例锁被持有），
-     *  代理发布延后至 {@link #onApplicationEvent(ContextRefreshedEvent)}。 */
+    /** 构造后回调：仅提升轻量配置引用（此时尚持单例锁，只碰自身字段，不触发任何业务 bean）。
+     *  实例/拦截器引用与 ready 门闩一律延后到 {@link #onApplicationEvent(ContextRefreshedEvent)}：
+     *  ready 若在此置 true，窗口期（实例未发布）静态入口过了就绪断言却拿 null 实例——名不副实。 */
     @PostConstruct
     public void init() {
         staticProperties = this.properties;
-        staticSensitizationPowerInterceptor = this.sensitizationPowerInterceptor;
-        ready = true;
     }
 
     /** 上下文刷新完成回调：此刻单例锁已释放（finishRefresh 阶段），取容器实例发布到静态引用。
      *  经容器取而非记 this，保留 AOP 代理形态（@Desensitization 切面语义与原 getBean 一致）；
      *  刷新失败的上下文不触发本事件，日志链路按 fail-open 跳过（见 getInstance 死锁防御注释）。 */
-    @Override
+    /** 容器刷新完成回调（@EventListener 形态：不实现 ApplicationListener 接口——见类头注） */
+    @org.springframework.context.event.EventListener(ContextRefreshedEvent.class)
     public void onApplicationEvent(ContextRefreshedEvent event) {
         staticInstance = event.getApplicationContext().getBean(DesHelper.class);
+        // 拦截器此刻才解析：单例锁已释放（finishRefresh 阶段），业务实现（含其依赖链）按需创建不再成环；
+        // 未覆盖时 provider 落到 @ConditionalOnMissingBean 的缺省实现，行为与直注入一致
+        staticSensitizationPowerInterceptor = sensitizationPowerInterceptorProvider.getIfAvailable();
+        // 门闩最后落：走到这里全部静态引用已发布，ready=true 才名副其实
+        // （与 onContextClosed 的"先清引用、最后清门闩"写序互为镜像）
+        ready = true;
     }
 
-    /** 上下文关闭回调：清理 init()/刷新发布提升的全部静态引用（遗留 #2，与发布配对的生命周期闭环）。
+    /** 上下文关闭回调：清理 init()/刷新发布提升的全部静态引用（与发布配对的生命周期闭环）。
      *  <p>动机：spring-test 多上下文、热重启等场景下，旧上下文的静态引用若不清理，会在下一上下文
      *  刷新完成前被当作"就绪"实例继续使用（陈旧配置、已销毁实例——DEF-1 刷新窗口的放大器）。
      *  清理后各入口回到既有语义：desensitizeLog/desensitizeView fail-fast（not ready）、
@@ -257,6 +279,34 @@ public class DesHelper implements ApplicationListener<ContextRefreshedEvent> {
      * @param obj 日志参数对象；null 原样返回
      * @return 克隆并脱敏后的新对象（入参不被修改，日志可安全输出）
      */
+    /**
+     * 便捷构造（测试/无容器直构场景）：拦截器直传，内部包装为固定返回的 provider——
+     * 发布时序与主构造一致（仍待刷新完成事件解析发布，防环语义不变）。
+     */
+    public DesHelper(JevokitDesensitizationProperties properties, SensitizationPowerInterceptor interceptor) {
+        this(properties, new org.springframework.beans.factory.ObjectProvider<SensitizationPowerInterceptor>() {
+            @Override
+            public SensitizationPowerInterceptor getIfAvailable() {
+                return interceptor;
+            }
+
+            @Override
+            public SensitizationPowerInterceptor getObject() {
+                return java.util.Objects.requireNonNull(interceptor);
+            }
+
+            @Override
+            public SensitizationPowerInterceptor getIfUnique() {   // Spring 5.x 为抽象方法（6.x 起 default）
+                return interceptor;
+            }
+
+            @Override
+            public SensitizationPowerInterceptor getObject(java.lang.Object... args) {
+                return java.util.Objects.requireNonNull(interceptor);
+            }
+        });
+    }
+
     public static Object desensitizeLog(Object obj) {
         Assert.isTrue(ready, "desHelper not ready");
         return DesUtil.desByProcessTypeWrap(DstProcessType.LOG, () -> desensitizeLogAfterClone(CloneUtil.deep(obj)));
@@ -327,7 +377,7 @@ public class DesHelper implements ApplicationListener<ContextRefreshedEvent> {
     public static boolean checkPower(DstLevel level){
         if(level != null) {
             if(ready){
-                // 引用快照后再用：onContextClosed 清理可能并发置空静态引用（遗留 #2），
+                // 引用快照后再用：onContextClosed 清理可能并发置空静态引用，
                 // 判空不满足时按安全默认（无权限）返回，绝不 NPE 阻断权限判定
                 JevokitDesensitizationProperties snapshot = getProperties();
                 SensitizationPowerInterceptor interceptor = staticSensitizationPowerInterceptor;

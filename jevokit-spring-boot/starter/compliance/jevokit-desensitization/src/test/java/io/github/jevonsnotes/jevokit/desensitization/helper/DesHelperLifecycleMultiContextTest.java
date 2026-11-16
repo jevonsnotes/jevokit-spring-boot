@@ -20,11 +20,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * DesHelper 静态引用生命周期回归测试（遗留 #2：ContextClosedEvent 清理配条款）。
+ * DesHelper 静态引用生命周期回归测试（ContextClosedEvent 清理配条款）。
  *
  * <p>DEF-1 修复把日志链路改为消费 init()（@PostConstruct）/ContextRefreshedEvent 提升的静态引用，
- * 但发布与清理不成对：spring-test 多上下文、热重启场景下，旧上下文的静态引用在下一上下文刷新
- * 完成前仍呈"就绪"态（陈旧配置、已销毁实例——DEF-1 刷新窗口的放大器）。修复后
+ * 但发布与清理须成对：spring-test 多上下文、热重启场景下，旧上下文的静态引用在下一上下文刷新
+ * 完成前若仍呈"就绪"态（陈旧配置、已销毁实例——DEF-1 刷新窗口的放大器）会被误用。修复后
  * ContextClosedEvent 清理全部静态引用，形成"刷新发布 → 关闭清理"的生命周期闭环。
  *
  * <p>形态参照 DesHelperLogPathNoContainerTest：静态状态经反射读写、前后置复位隔离；
@@ -67,7 +67,7 @@ class DesHelperLifecycleMultiContextTest {
     }
 
     @Test
-    @DisplayName("多上下文：第二上下文刷新后 ready 重新置位并覆盖引用，关闭后全部清理（遗留 #2 回归）")
+    @DisplayName("多上下文：第二上下文刷新后 ready 重新置位并覆盖引用，关闭后全部清理（关闭清理回归）")
     void secondContextRefreshRepublishesAndCloseCleansUp() {
         AnnotationConfigApplicationContext contextA = new AnnotationConfigApplicationContext(DesHelperConfig.class);
         try {

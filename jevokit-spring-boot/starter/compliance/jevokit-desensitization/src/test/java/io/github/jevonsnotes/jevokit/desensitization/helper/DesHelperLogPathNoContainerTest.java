@@ -24,7 +24,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * <p>DEF-1：logback 脱敏过滤器在任意线程的日志事件上曾调 SpringUtil.getBean 取 DesHelper 与
  * 配置——上下文刷新期间 main 线程持单例锁创建 bean（redisson 连接回调打日志即触发），getBean
- * 阻塞在单例锁上形成三方循环等待，JVM 永久挂起（surefire fork 全量跑 20+ 分钟无进展）。
+ * 阻塞在单例锁上形成三方循环等待，JVM 永久挂起。
  * 修复后日志路径仅消费 init()/ContextRefreshedEvent 提升的静态引用，对容器零依赖。
  *
  * <p>本类以"无任何可用 Spring 容器"为前置（SpringUtil 静态上下文置 null），锁定四条契约：
@@ -76,8 +76,10 @@ class DesHelperLogPathNoContainerTest {
 
     @Test
     @DisplayName("就绪但无容器：JSON 报文参数脱敏经静态配置完成，对象参数 fail-open 原样返回（DEF-1 回归）")
-    void logPathWorksWithoutSpringContainer() {
+    void logPathWorksWithoutSpringContainer() throws Exception {
         new DesHelper(minimalProperties(), new DefaultSensitizationPowerInterceptor()).init();
+        // 直构无容器场景没有刷新事件，手动模拟其等价终态（ready 随事件最后落——见 DesHelper 注释）
+        setStaticField("ready", true);
         // 模拟"容器不可用"环境：SpringUtil 静态上下文置 null——修复前此形态下日志路径的
         // SpringUtil.getBean 直接抛 UtilException/NoSuchBeanDefinition（或持锁场景下死锁）
         writeSpringUtilContext(null);
@@ -96,8 +98,10 @@ class DesHelperLogPathNoContainerTest {
     void objectArgUsesPublishedInstanceWithoutContainer() throws Exception {
         DesHelper helper = new DesHelper(minimalProperties(), new DefaultSensitizationPowerInterceptor());
         helper.init();
-        // 模拟 ContextRefreshedEvent 发布效果（生产经容器 getBean 得代理实例；单测无容器，直填裸实例验证零容器通路）
+        // 模拟 ContextRefreshedEvent 发布效果（生产经容器 getBean 得代理实例；单测无容器，直填裸实例验证零容器通路；
+        // ready 亦随事件最后落——模拟完整就绪终态）
         setStaticField("staticInstance", helper);
+        setStaticField("ready", true);
         writeSpringUtilContext(null);
 
         Object out = DesHelper.desensitizeLog(new ComplexLogArg());
