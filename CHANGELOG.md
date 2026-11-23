@@ -4,7 +4,19 @@
 
 ## [未发布]
 
+### 新增
+
+- **jevokit-excel 上传前置防护 `ExcelUploadGuard`**：`guard(part, maxSizeBytes, exts...)` 按扩展名（忽略大小写）/ MIME（默认 xlsx、xls、octet-stream 回退，可自定义）/ 大小三层快速拒绝非法上传，不合格抛 `ExcelException`（面向使用方的短消息）。声明式显式调用，不影响现有端点行为；MIME 为客户端可控头，仅作低成本防线，安全边界仍由业务层负责（zip 炸弹由 POI `ZipSecureFile` 默认阈值兜底）
+- **`@Excel` 新增 `timezone` 与 `datePattern`**：`timezone` 按目标时区解释 Excel 中的墙钟时间（取 JVM 本地墙钟字段、按目标区重建，`UTC` + 东八区 JVM 下 `2026-01-01 00:00` → `2026-01-01T00:00Z`，与 exceljs 口径一致；非法时区名启动即抛）；`datePattern` 控制日期列转 String 的格式（缺省 `yyyy-MM-dd HH:mm:ss`）
+- **`ExcelException` 行级定位**：新增 `rowIndex`/`columnIndex`/`fieldName`/`cellValue`（1 基，与 Excel 视觉行列号一致）及对应构造器，解析失败消息改为"行 N 列 M 字段[x] 值[y] 转 Z 失败：原因"，详细原因仍落日志；原有构造器定位字段初始化为 -1/null
+
 ### 修复
+
+- **jevokit-excel 解析语义修正与校验补齐**：
+  1. **xlsx 读取改用 POI 官方 SAX（新增 `SheetRowReader`）**：hutool `readBySax` 以 "rId(sheetIndex+1)" 定位工作表，隐含 "rId1 = 第一个 sheet" 假设——仅对 Excel/WPS 生成的文件成立；POI 等程序生成的 xlsx 的 `workbook.xml.rels` 常为 rId1=sharedStrings、rId3=sheet1，hutool 会把共享字符串表当工作表解析——**静默 0 行、不抛异常**（生产数据处理类风险：拿到空列表而非报错）。新读取器按 `xl/worksheets/sheetN.xml` 序流式定位，共享字符串/内联文本/公式缓存值/布尔/错误值/日期样式语义与旧读取器对齐；公式列只取缓存值（不再误把 `<f>` 公式串拼进值）
+  2. **`valueConvert` 重写**：数值列统一走 BigDecimal 精确转换（Integer/Long/Short/Byte 溢出或小数损失即抛，不再静默截断）；BigDecimal 采用最短字面量语义（`123.0` 归一为 `123`）；数值文本支持 Boolean/枚举/日期解析；String 目标统一 trim（Excel 文本首尾空格为录入噪声，与环境变量的刻意空格语义不同）
+  3. **`@Valid` 校验真正生效**：此前类注释承诺"@NotNull 等校验随绑定生效"但实现缺失——现参数同时标注 `@Valid` 时经 `WebDataBinderFactory` 绑定并校验，错误消息聚合成一条 `ExcelException`（未标注 `@Valid` 行为不变，兼容存量）
+  4. 行级定位异常不再被 `catch (Exception e)` 二次包装成"仅 cause 消息"，定位字段直达调用方
 
 - **jevokit-api `JSecureUploadGuard` 在 actuator 环境下双映射 NoUnique 启动失败（3.5.3.0 引入）**：上传裸奔检测防线按具体类型 `RequestMappingHandlerMapping` 注入 ObjectProvider 并在启动尾期 `ifAvailable`——actuator 环境下 `controllerEndpointHandlerMapping` 亦为该类型子类，双命中抛 `NoUniqueBeanDefinitionException`。修复为注入 BeanFactory 按**标准 bean 名** `requestMappingHandlerMapping` 精确获取（子类 bean 不再参与匹配；无 Web 环境该名不存在时跳过，原语义保留）。该问题在 3.5.3.0/3.5.3.1 期间被 desHelper 循环环遮挡未暴露，环修复（3.5.3.2）后启动前进至此处才显现。回归：双同类型映射 bean 并存场景按名取、防线检出能力不降（模块 171 用例）
 

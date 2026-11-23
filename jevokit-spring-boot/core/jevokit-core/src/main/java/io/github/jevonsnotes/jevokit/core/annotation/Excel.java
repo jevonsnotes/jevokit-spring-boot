@@ -30,4 +30,20 @@ public @interface Excel {
      * @return
      */
     int sheet() default 0;
+
+    /**
+     * 日期列时区重锚（墙钟口径）：缺省空 = 兼容现状（不做重锚，按 JVM 默认时区处理）；
+     * 非空时对 Excel 日期列做"取墙钟、按目标区重建"变换——SAX 读取器给出的 Date 是
+     * JVM 时区口径，本参数按 ZoneId 合法名（如 "UTC"、"Asia/Shanghai"）把同一墙钟
+     * 时刻重锚到目标区（如 timezone="UTC" 时本地 2026-01-01 零点 → 2026-01-01T00:00Z，
+     * 与 exceljs 同口径）。影响 Date→String（{@link #datePattern}）与 Date→Long 两条转换。
+     */
+    String timezone() default "";
+
+    /**
+     * Date→String 输出格式：缺省空 = 兼容现状（yyyy-MM-dd HH:mm:ss，本地区）；
+     * 非空时按本 pattern 格式化（hutool DateUtil 格式语法，如 "yyyy-MM-dd" 可输出不带
+     * 零点时分秒的纯日期串），且格式化时区遵循 {@link #timezone}。
+     */
+    String datePattern() default "";
 }
