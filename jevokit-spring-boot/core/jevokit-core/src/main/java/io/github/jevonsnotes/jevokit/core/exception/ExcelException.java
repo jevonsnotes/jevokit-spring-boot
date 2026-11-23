@@ -5,6 +5,15 @@ package io.github.jevonsnotes.jevokit.core.exception;
  * <p>各构造器语义与 RuntimeException 标准构造器一致（下方方法注释为 JDK 契约原文，保留作参照）。
  */
 public class ExcelException extends RuntimeException{
+
+    /** 定位信息：行号（1 基，Excel 视觉行号）；-1 表示未定位（非行级错误）。 */
+    private final int rowIndex;
+    /** 定位信息：列号（1 基）；-1 表示未定位。 */
+    private final int columnIndex;
+    /** 定位信息：目标字段名；null 表示未定位。 */
+    private final String fieldName;
+    /** 定位信息：触发失败的单元格原值（toString 截断表示）。 */
+    private final String cellValue;
     /**
      * Constructs a new runtime exception with {@code null} as its
      * detail message.  The cause is not initialized, and may subsequently be
@@ -12,6 +21,10 @@ public class ExcelException extends RuntimeException{
      */
     public ExcelException() {
         super();
+        this.rowIndex = -1;
+        this.columnIndex = -1;
+        this.fieldName = null;
+        this.cellValue = null;
     }
 
     /**
@@ -24,6 +37,10 @@ public class ExcelException extends RuntimeException{
      */
     public ExcelException(String message) {
         super(message);
+        this.rowIndex = -1;
+        this.columnIndex = -1;
+        this.fieldName = null;
+        this.cellValue = null;
     }
 
     /**
@@ -42,6 +59,10 @@ public class ExcelException extends RuntimeException{
      */
     public ExcelException(String message, Throwable cause) {
         super(message, cause);
+        this.rowIndex = -1;
+        this.columnIndex = -1;
+        this.fieldName = null;
+        this.cellValue = null;
     }
 
     /**
@@ -59,6 +80,10 @@ public class ExcelException extends RuntimeException{
      */
     public ExcelException(Throwable cause) {
         super(cause);
+        this.rowIndex = -1;
+        this.columnIndex = -1;
+        this.fieldName = null;
+        this.cellValue = null;
     }
 
     /**
@@ -77,5 +102,39 @@ public class ExcelException extends RuntimeException{
      */
     protected ExcelException(String message, Throwable cause, boolean enableSuppression, boolean writableStackTrace) {
         super(message, cause, enableSuppression, writableStackTrace);
+        this.rowIndex = -1;
+        this.columnIndex = -1;
+        this.fieldName = null;
+        this.cellValue = null;
+    }
+
+    /** 带行级定位的构造器（诊断增强：不改"整单抛"语义，仅让错误可直接拼 {row, reason}）。 */
+    public ExcelException(String message, int rowIndex, int columnIndex, String fieldName, Object cellValue) {
+        super(message);
+        this.rowIndex = rowIndex;
+        this.columnIndex = columnIndex;
+        this.fieldName = fieldName;
+        this.cellValue = cellValue == null ? null : String.valueOf(cellValue);
+    }
+
+
+    /** 行号（1 基）；-1 = 未定位。 */
+    public int getRowIndex() {
+        return rowIndex;
+    }
+
+    /** 列号（1 基）；-1 = 未定位。 */
+    public int getColumnIndex() {
+        return columnIndex;
+    }
+
+    /** 目标字段名；null = 未定位。 */
+    public String getFieldName() {
+        return fieldName;
+    }
+
+    /** 触发失败的单元格原值（字符串形态）；null = 无。 */
+    public String getCellValue() {
+        return cellValue;
     }
 }
