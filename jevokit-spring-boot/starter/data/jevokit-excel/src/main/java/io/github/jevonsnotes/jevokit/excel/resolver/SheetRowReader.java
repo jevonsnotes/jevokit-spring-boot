@@ -1,7 +1,9 @@
 package io.github.jevonsnotes.jevokit.excel.resolver;
 
 import cn.hutool.core.util.StrUtil;
+import cn.hutool.poi.excel.sax.Excel03SaxReader;
 import org.apache.poi.openxml4j.opc.OPCPackage;
+import org.apache.poi.openxml4j.opc.PackagingURIHelper;
 import org.apache.poi.xssf.eventusermodel.ReadOnlySharedStringsTable;
 import org.apache.poi.xssf.eventusermodel.XSSFReader;
 import org.apache.poi.xssf.model.Styles;
@@ -13,31 +15,44 @@ import org.xml.sax.helpers.DefaultHandler;
 import javax.xml.parsers.SAXParser;
 import javax.xml.parsers.SAXParserFactory;
 import java.io.InputStream;
-import java.io.UncheckedIOException;
+import java.io.PushbackInputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Date;
+import java.util.Arrays;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * xlsx 行读取器（POI 官方 SAX 事件模型，流式、低内存）。
+ * Excel 行读取器（流式、低内存）：按文件头分流两种格式。
+ * <ul>
+ *   <li><b>xlsx</b>（OOXML / ZIP 容器）：POI 官方 SAX 事件模型，见 {@link SheetHandler}；</li>
+ *   <li><b>xls</b>（Excel 97-2003 / OLE2 容器）：委托 hutool {@link Excel03SaxReader}
+ *       （BIFF 记录流读取，不存在下述 rId 假设问题，行为与引入本类之前一致）。</li>
+ * </ul>
  *
- * <p><b>为什么不用 hutool {@code ExcelUtil.readBySax}</b>：hutool 以 "rId(sheetIndex+1)"
- * 定位工作表，隐含假设 "rId1 = 第一个 sheet"——该假设仅对 Excel/WPS 生成的文件成立；
- * POI 等程序生成的 xlsx 的 workbook.xml.rels 常为 rId1=sharedStrings、rId2=styles、
- * rId3=sheet1，hutool 会把 sharedStrings.xml 当工作表解析——**静默 0 行、无异常**。
- * 本类按 XSSFReader 的 sheet 迭代顺序（与 sheet 视觉顺序一致）流式定位，对两种来源
- * 均正确。
+ * <p><b>为什么 xlsx 不用 hutool {@code ExcelUtil.readBySax}（5.8.46）</b>：hutool 先按
+ * workbook.xml 解析出 sheet 的 rId，再把 "rId 序号 - 1" 当作工作表下标过滤行——隐含假设
+ * "rId1 = 第一个 sheet"。该假设仅对 Excel/WPS 生成的文件成立；POI 等程序生成的 xlsx 的
+ * workbook.xml.rels 常为 rId1=sharedStrings、rId2=styles、rId3=sheet1，序号减一后与行过滤的
+ * 下标对不上——**整表 0 行、不抛异常**（实测）。本类按工作表部件名（sheetN.xml）序流式定位，
+ * 与视觉顺序一致，对两种来源均正确。
  *
- * <p>取值语义与 hutool SAX 对齐（转换层 {@code ExcelResolver#valueConvert} 依赖）：
+ * <p>取值语义（转换层 {@code ExcelResolver#valueConvert} 依赖）：
  * <ul>
  *   <li>共享字符串 / 内联文本 / 公式字符串缓存 → String</li>
  *   <li>布尔 cell → Boolean</li>
  *   <li>数值 cell：按样式判定日期格式 → Date；否则整数 → Long、含小数 → Double</li>
- *   <li>错误 cell → 错误文本（如 #DIV/0!）</li>
- *   <li>空行跳过；行内空 cell 以 null 占位（稀疏单元格按列引用对齐列号）</li>
+ *   <li>错误 cell → 错误文本（如 #DIV/0!）；公式取缓存值（数值/字符串）</li>
+ *   <li>全空行（含仅格式的空白单元格行）跳过；行内空 cell 以 null 占位（稀疏单元格按引用列号
+ *       对齐，行尾空占位裁掉；单元格缺 r 属性时按出现顺序顺延列号）</li>
+ *   <li>日期 cell 遵循工作簿的 1904 日期系统（{@code <workbookPr date1904>}）</li>
  * </ul>
  */
 final class SheetRowReader {
+
+    /** xlsx（OOXML）文件头：ZIP local file header "PK␃␄"。其余（OLE2 "D0 CF 11 E0…"）按 xls 处理。 */
+    private static final byte[] ZIP_HEADER = {0x50, 0x4B, 0x03, 0x04};
 
     /** 行消费回调：视觉行号（0 基，与 hutool SAX 一致）与行单元格列表。 */
     @FunctionalInterface
@@ -49,46 +64,91 @@ final class SheetRowReader {
     }
 
     /**
-     * 流式读取指定工作表。
+     * 流式读取指定工作表（xlsx / xls 按文件头自动分流）。
      *
-     * @param in          xlsx 输入流
+     * @param in          Excel 输入流
      * @param sheetIndex  工作表下标（0 基视觉顺序）
      * @param rowConsumer 行回调
      * @throws RuntimeException 文件格式非法或解析失败（由调用方包装为协议异常）
      */
     static void read(InputStream in, int sheetIndex, RowConsumer rowConsumer) {
         try {
-            OPCPackage pkg = OPCPackage.open(in);
-            try {
-                XSSFReader reader = new XSSFReader(pkg);
-                List<Integer> sheetParts = new ArrayList<>(4);
-                Styles styles = safeStyles(reader);
-                ReadOnlySharedStringsTable strings = safeSharedStrings(pkg);
-                // 收集全部工作表部件序号（XSSFReader 无公共 API 给出 relId，按部件名序取第 N 个 worksheet）
-                List<String> worksheetNames = new ArrayList<>(4);
-                for (var part : pkg.getParts()) {
-                    String name = part.getPartName().getName();
-                    if (name.startsWith("/xl/worksheets/sheet") && name.endsWith(".xml")) {
-                        worksheetNames.add(name);
-                    }
-                }
-                worksheetNames.sort(java.util.Comparator.comparing(SheetRowReader::sheetOrder));
-                if (sheetIndex < 0 || sheetIndex >= worksheetNames.size()) {
-                    return;   // 下标越界：与原语义一致（无行回调）
-                }
-                InputStream sheetStream = pkg.getPart(
-                        org.apache.poi.openxml4j.opc.PackagingURIHelper.createPartName(worksheetNames.get(sheetIndex)))
-                        .getInputStream();
-                SheetHandler handler = new SheetHandler(styles, strings, rowConsumer);
-                SAXParserFactory factory = SAXParserFactory.newInstance();
-                factory.setNamespaceAware(false);
-                SAXParser parser = factory.newSAXParser();
-                parser.parse(new InputSource(sheetStream), handler);
-            } finally {
-                pkg.revert();
+            // 只窥探文件头、读完推回：不把整个上传读进内存
+            PushbackInputStream stream = new PushbackInputStream(in, ZIP_HEADER.length);
+            byte[] head = new byte[ZIP_HEADER.length];
+            int n = 0;
+            int read;
+            while (n < head.length && (read = stream.read(head, n, head.length - n)) != -1) {
+                n += read;
+            }
+            stream.unread(head, 0, n);
+            if (n == ZIP_HEADER.length && Arrays.equals(head, ZIP_HEADER)) {
+                readXlsx(stream, sheetIndex, rowConsumer);
+            } else {
+                readXls(stream, sheetIndex, rowConsumer);
             }
         } catch (Exception e) {
-            throw new IllegalStateException("xlsx 流式解析失败：" + e.getMessage(), e);
+            throw new IllegalStateException("excel 流式解析失败：" + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * xls（Excel 97-2003）：沿用 hutool 的 Excel03 事件读取器（引入本类之前 xls 即走这条路，
+     * 取值口径不变）。
+     */
+    private static void readXls(InputStream in, int sheetIndex, RowConsumer rowConsumer) {
+        new Excel03SaxReader((sheet, rowIndex, rowCells) -> rowConsumer.accept(rowIndex, rowCells))
+                .read(in, sheetIndex);
+    }
+
+    private static void readXlsx(InputStream in, int sheetIndex, RowConsumer rowConsumer) throws Exception {
+        OPCPackage pkg = OPCPackage.open(in);
+        try {
+            XSSFReader reader = new XSSFReader(pkg);
+            Styles styles = safeStyles(reader);
+            ReadOnlySharedStringsTable strings = safeSharedStrings(pkg);
+            // 收集全部工作表部件名，按 sheetN 的数字序取第 N 个（XSSFReader 无公共 API 给出 relId）
+            List<String> worksheetNames = new ArrayList<>(4);
+            for (var part : pkg.getParts()) {
+                String name = part.getPartName().getName();
+                if (name.startsWith("/xl/worksheets/sheet") && name.endsWith(".xml")) {
+                    worksheetNames.add(name);
+                }
+            }
+            worksheetNames.sort(java.util.Comparator.comparing(SheetRowReader::sheetOrder));
+            if (sheetIndex < 0 || sheetIndex >= worksheetNames.size()) {
+                return;   // 下标越界：与原语义一致（无行回调）
+            }
+            InputStream sheetStream = pkg.getPart(
+                            PackagingURIHelper.createPartName(worksheetNames.get(sheetIndex)))
+                    .getInputStream();
+            SheetHandler handler = new SheetHandler(styles, strings, use1904DateSystem(reader), rowConsumer);
+            SAXParserFactory factory = SAXParserFactory.newInstance();
+            factory.setNamespaceAware(false);
+            SAXParser parser = factory.newSAXParser();
+            parser.parse(new InputSource(sheetStream), handler);
+        } finally {
+            pkg.revert();
+        }
+    }
+
+    /**
+     * 1904 日期系统判定（Mac Excel 2011 及更早/部分第三方生成器）：workbook.xml 的
+     * {@code <workbookPr date1904="1|true"/>}。未开启即 1900 系统（默认）。
+     */
+    private static boolean use1904DateSystem(XSSFReader reader) {
+        try (InputStream wb = reader.getWorkbookData()) {
+            byte[] bytes = new byte[8192];   // workbookPr 位于文档头部，8K 足够
+            StringBuilder sb = new StringBuilder();
+            int n;
+            while (sb.length() < 8192 && (n = wb.read(bytes)) != -1) {
+                sb.append(new String(bytes, 0, n, StandardCharsets.UTF_8));
+            }
+            Matcher m = Pattern.compile("<workbookPr\\b[^>]*\\sdate1904\\s*=\\s*\"(1|true)\"")
+                    .matcher(sb);
+            return m.find();
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -123,44 +183,47 @@ final class SheetRowReader {
         private final ReadOnlySharedStringsTable strings;
         private final RowConsumer rowConsumer;
 
-        private long rowIndex;
+        private final boolean use1904DateSystem;
+
+        private long rowIndex = -1;
         private List<Object> rowCells;
         private String cellType;
-        private String cellRef;
         private int cellStyleIndex = -1;
         private final StringBuilder text = new StringBuilder();
         private boolean inCell;
         private boolean inValue;   // 仅累积 <v>（值）与内联 <t>（文本）内容，跳过 <f> 公式串
-        private int maxColumn;
+        private int lastColumn = -1;   // 当前行已出现的最大列号（cell 缺 r 属性时顺延）
+        private int cellColumn = -1;
+        private boolean rowHasValue;   // 行内是否出现过非空值（全空行跳过）
 
-        SheetHandler(Styles styles, ReadOnlySharedStringsTable strings, RowConsumer rowConsumer) {
+        SheetHandler(Styles styles, ReadOnlySharedStringsTable strings,
+                     boolean use1904DateSystem, RowConsumer rowConsumer) {
             this.styles = styles;
             this.strings = strings;
+            this.use1904DateSystem = use1904DateSystem;
             this.rowConsumer = rowConsumer;
         }
 
         @Override
         public void startElement(String uri, String localName, String qName, Attributes attributes) {
-            switch (qName) {
-                case "row" -> {
-                    String r = attributes.getValue("r");
-                    rowIndex = StrUtil.isBlank(r) ? rowIndex : Long.parseLong(r) - 1;
-                    rowCells = new ArrayList<>();
-                    maxColumn = -1;
-                }
-                case "c" -> {
-                    inCell = true;
-                    text.setLength(0);
-                    cellRef = attributes.getValue("r");
-                    cellType = attributes.getValue("t");
-                    String s = attributes.getValue("s");
-                    cellStyleIndex = StrUtil.isBlank(s) ? -1 : Integer.parseInt(s);
-                }
-                case "v", "t" -> inValue = inCell;   // 公式 <f> 不累积
-                default -> {
-                    // 其余元素忽略
-                }
+            if ("row".equals(qName)) {
+                String r = attributes.getValue("r");
+                // 行号缺 r 属性时按出现顺序顺延（部分第三方生成器省略 r）
+                rowIndex = StrUtil.isBlank(r) ? rowIndex + 1 : Long.parseLong(r) - 1;
+                rowCells = new ArrayList<>();
+                lastColumn = -1;
+                rowHasValue = false;
+            } else if ("c".equals(qName)) {
+                inCell = true;
+                text.setLength(0);
+                cellColumn = columnIndex(attributes.getValue("r"));   // -1 = 缺 r 属性，落盘时顺延
+                cellType = attributes.getValue("t");
+                String s = attributes.getValue("s");
+                cellStyleIndex = StrUtil.isBlank(s) ? -1 : Integer.parseInt(s);
+            } else if ("v".equals(qName) || "t".equals(qName)) {
+                inValue = inCell;   // 公式 <f> 不累积
             }
+            // 其余元素忽略
         }
 
         @Override
@@ -177,24 +240,31 @@ final class SheetRowReader {
             }
             if ("c".equals(qName) && inCell) {
                 inCell = false;
-                int column = columnIndex(cellRef);
+                if (cellColumn < 0) {
+                    cellColumn = lastColumn + 1;   // 缺 r 属性：按出现顺序顺延
+                }
+                lastColumn = cellColumn;
                 Object value = cellValue();
-                if (column >= 0) {
-                    while (rowCells.size() <= column) {
-                        rowCells.add(null);
-                    }
-                    rowCells.set(column, value);
-                    maxColumn = Math.max(maxColumn, column);
+                while (rowCells.size() <= cellColumn) {
+                    rowCells.add(null);
+                }
+                rowCells.set(cellColumn, value);
+                if (value != null) {
+                    rowHasValue = true;
                 }
             } else if ("row".equals(qName) && rowCells != null) {
-                if (maxColumn >= 0) {   // 空行跳过（与原 hutool 行为一致）
-                    rowConsumer.accept(rowIndex, new ArrayList<>(rowCells.subList(0, maxColumn + 1)));
+                if (rowHasValue) {   // 全空行（含仅格式的空白单元格行）跳过
+                    int last = rowCells.size() - 1;
+                    while (last >= 0 && rowCells.get(last) == null) {
+                        last--;   // 去掉尾部空占位
+                    }
+                    rowConsumer.accept(rowIndex, new ArrayList<>(rowCells.subList(0, last + 1)));
                 }
                 rowCells = null;
             }
         }
 
-        /** 按 cell 类型产出原始值（与 hutool SAX 的类型口径对齐）。 */
+        /** 按 cell 类型产出原始值（数值 typed：整数 Long / 小数 Double；日期 Date）。 */
         private Object cellValue() {
             String raw = text.toString();
             if (StrUtil.isBlank(raw)) {
@@ -218,7 +288,7 @@ final class SheetRowReader {
             try {
                 double d = Double.parseDouble(trimmed);
                 if (isDateStyle()) {
-                    return org.apache.poi.ss.usermodel.DateUtil.getJavaDate(d);
+                    return org.apache.poi.ss.usermodel.DateUtil.getJavaDate(d, use1904DateSystem);
                 }
                 return isWhole(d) ? (Object) (long) d : (Object) d;
             } catch (NumberFormatException e) {

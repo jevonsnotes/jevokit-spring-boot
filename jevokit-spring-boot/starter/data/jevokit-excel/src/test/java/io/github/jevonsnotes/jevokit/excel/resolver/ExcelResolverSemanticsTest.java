@@ -10,6 +10,7 @@ import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.CellRangeAddress;
 import org.apache.poi.xssf.usermodel.XSSFFormulaEvaluator;
 import org.apache.poi.xssf.usermodel.XSSFRichTextString;
+import org.apache.poi.hssf.usermodel.HSSFWorkbook;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
@@ -99,6 +100,7 @@ class ExcelResolverSemanticsTest {
         public void m4(@Excel List<SimpleRow> rows) { }
         public void m5(@Excel @jakarta.validation.Valid List<SimpleRow> rows) { }
         public void m6(@Excel List<PrimitiveRow> rows) { }
+        public void m7(@Excel(ignoreRows = 1) List<Row1> rows) { }
     }
 
     // ───────────────── xlsx 构造器 ─────────────────
@@ -121,6 +123,15 @@ class ExcelResolverSemanticsTest {
     @FunctionalInterface
     interface Consumer<T> {
         void accept(T t) throws Exception;
+    }
+
+    /** 把任意工作簿字节落到当前临时文件（xls 等 XSSF 之外的格式）。 */
+    private void writeBytes(byte[] bytes) throws Exception {
+        if (tempFile != null) {
+            FileUtil.del(tempFile);
+        }
+        tempFile = File.createTempFile("repro-", ".bin");
+        FileUtil.writeBytes(bytes, tempFile);
     }
 
     /** 走 resolver：按桩方法名解析当前临时文件（无 Binding 工厂）。 */
@@ -342,6 +353,31 @@ class ExcelResolverSemanticsTest {
         assertThat(row.ratio).as("Double→double").isEqualTo(1.5);
         assertThat(row.active).as("Boolean cell→boolean").isTrue();
         assertThat(row.flagText).as("Boolean cell→String").isEqualTo("false");
+    }
+
+    // ───────────────── 格式覆盖：xls（Excel 97-2003） ─────────────────
+
+    @Test
+    @DisplayName("xls（Excel 97-2003）仍可解析：文本/数值语义与 xlsx 一致（替换读取器前的既有能力，不可回退）")
+    void legacyXlsStillParses() throws Exception {
+        try (HSSFWorkbook wb = new HSSFWorkbook(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet sheet = wb.createSheet("sheet0");
+            Row header = sheet.createRow(0);              // 表头：ignoreRows = 1 跳过
+            header.createCell(0).setCellValue("text");
+            header.createCell(1).setCellValue("count");
+            Row row = sheet.createRow(1);
+            row.createCell(0).setCellValue("  xls row  ");
+            row.createCell(1).setCellValue(7);
+            row.createCell(3).setCellValue(12.5);
+            wb.write(out);
+            writeBytes(out.toByteArray());
+        }
+        List<?> rows = resolve("m7");
+        assertThat(rows).hasSize(1);
+        Row1 row = (Row1) rows.get(0);
+        assertThat(row.text).as("xls 文本列 trim").isEqualTo("xls row");
+        assertThat(row.count).as("xls 数值列 → Integer").isEqualTo(7);
+        assertThat(row.amount).as("xls 小数列 → BigDecimal 最短字面量").isEqualByComparingTo("12.5");
     }
 
     @Test
