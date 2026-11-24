@@ -633,7 +633,9 @@ spring:
 - 支持json数据、excel文件上传（multipart，xlsx / xls，流式低内存解析）自动解析。
 - 支持@BeanField声明字段顺序
 - 日期列支持 `timezone`（按目标时区解释 Excel 墙钟，如文件按 UTC 录入、服务在东八区）与 `datePattern`（转 String 时的格式，缺省 `yyyy-MM-dd HH:mm:ss`）
-- 参数同时标注 `@Valid` 时随绑定执行 Bean Validation，校验错误聚合抛 `ExcelException`
+- 参数同时标注 `@Valid` 时**逐行**执行 Bean Validation（集合不会被整体级联，框架逐行校验），错误消息带行号，聚合抛 `ExcelException`
+- 需要真实行号时用 `List<ExcelRow<T>>` 接收，框架自动填充 Excel 视觉行号（1 基，含被 `ignoreRows` 跳过的表头）
+- 空行策略 `emptyRows`（枚举 `EmptyRows`）：`TRIM_TRAILING` 默认（只去掉最后一个有数据的行之后的空行、中间空行保留）、`DROP_ALL`（全去掉）、`KEEP_ALL`（全保留）
 - 解析失败抛 `ExcelException` 并携带行/列/字段/原始值定位（`getRowIndex()`/`getColumnIndex()`/`getFieldName()`/`getCellValue()`）
 - 上传前置防护（可选，默认关闭）：`@Excel(maxSize = "5MB", accept = {"xlsx"})` 声明式三层校验（扩展名 / MIME / 大小），解析前执行（用法见下方示例）
 
@@ -662,6 +664,23 @@ public class ExcelApi {
 
 }
 ```
+
+**行号与空行策略（可选）**：默认行为与之前一致（`List<T>` 接收、`TRIM_TRAILING`）。
+
+```java
+// 需要 Excel 行号：泛型声明为 ExcelRow<T>，框架自动塞入视觉行号（1 基，表头占第 1 行）
+@Excel(ignoreRows = 1)
+public ApiResponse importWithRowNum(List<ExcelRow<ExcelVo>> rows) {
+    rows.forEach(r -> log.info("第 {} 行：{}", r.getRowNum(), r.getData()));
+    return ApiResponse.ok(rows.size());
+}
+
+// 空行策略：默认 TRIM_TRAILING；需要去掉中间空行用 DROP_ALL，需要保留尾部空行用 KEEP_ALL
+@Excel(ignoreRows = 1, emptyRows = EmptyRows.DROP_ALL)
+public ApiResponse importStrict(List<ExcelVo> rows) { ... }
+```
+
+> "空行"指文件里存在但没有数据值的行（仅格式的空白行也算；文件里根本不存在的行不合成）。
 
 **上传前置防护（可选，默认关闭）**：`@Excel` 支持声明式防护——配置 `maxSize`（Spring DataSize 语法，
 如 `"5MB"` / `"512KB"` / 纯数字按字节）或 `accept`（允许的扩展名，小写不带点，忽略大小写）即启用三层校验

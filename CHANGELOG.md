@@ -7,15 +7,19 @@
 ### 新增
 
 - **`@Excel` 声明式上传防护（大小上限 / 扩展名白名单，默认关闭）**：新增 `maxSize`（Spring DataSize 语法，如 `"5MB"` / `"512KB"` / 纯数字按字节）与 `accept`（允许的扩展名，忽略大小写）两个注解参数，任一非空即在**解析前**按 `ExcelUploadGuard` 做三层校验（扩展名 / MIME / 大小），不合规抛 `ExcelException`（`maxSize` 配置非法直接报错、不静默忽略）；均不配置 = 行为与之前一致。`ExcelUploadGuard` 保留为可独立调用的工具（非 `@Excel` 流程、自定义 MIME 白名单）；`@Excel` 流程的解析早于 Controller 方法体，方法体内调用已晚，故推荐声明式。sample 的 `/excel/importExcelGuarded` 已改为声明式（`@Excel(maxSize = "5MB", accept = "xlsx")`），E2E 覆盖放行/三类拒绝/默认关闭
+- **`ExcelRow<T>` 行号包装（需要真实行号时）**：Controller 参数声明为 `List<ExcelRow<T>>` 时，解析层自动把每行包装为 `ExcelRow<T>`（`getData()` 业务对象、`getRowNum()` Excel 视觉行号，1 基，含被 `ignoreRows` 跳过的表头；JSON 入参取数组序号）；声明为 `List<T>` 的存量端点行为不变
+- **`@Excel(emptyRows)` 空行策略（枚举 `EmptyRows`）**：`TRIM_TRAILING`（默认，只去掉最后一个有数据的行之后的空行、中间空行保留）、`DROP_ALL`（去掉全部空行）、`KEEP_ALL`（全部保留，末尾空行得到全空对象）。"空行"指文件里存在但没有数据值的行（仅格式的空白行也算；不存在的行不合成）
 - **`@Excel` 新增 `timezone` 与 `datePattern`**：`timezone` 按目标时区解释 Excel 中的墙钟时间（取 JVM 本地墙钟字段、按目标区重建，`UTC` + 东八区 JVM 下 `2026-01-01 00:00` → `2026-01-01T00:00Z`，与 exceljs 口径一致；非法时区名启动即抛）；`datePattern` 控制日期列转 String 的格式（缺省 `yyyy-MM-dd HH:mm:ss`）
 - **`ExcelException` 行级定位**：新增 `rowIndex`/`columnIndex`/`fieldName`/`cellValue`（1 基，与 Excel 视觉行列号一致）及对应构造器，解析失败消息改为"行 N 列 M 字段[x] 值[y] 转 Z 失败：原因"，详细原因仍落日志；原有构造器定位字段初始化为 -1/null
 
 ### 修复
 
+- **jevokit-excel Date→Date 的 timezone 重锚被提前返回短路（快照反馈阻断 bug）**：`valueConvert` 的"可赋值即返回"判断对 `Date` 目标字段成立，重锚逻辑被短路——只有 Date→String/Long 生效，主场景 Date→Date 永远按 JVM 时区。修复：重锚移到提前返回之前，并删除 Date 分支内的重复重锚调用（否则二次偏移）。回归：Date→Date / Date→String / Date→Long 三条路径与无 timezone 路径均有用例
+- **jevokit-excel `@Valid` 改为逐行校验（此前对元素约束实际不生效）**：Bean Validation 不会级联集合元素，对 `List` 整体 `validate()` 对元素的 `@NotNull` 等约束是空操作（此前用例用"一律拒绝"的自定义校验器验证，掩盖了这一点）。修复为逐行 `DataBinder.validate()`：`List<T>` 校验元素、`List<ExcelRow<T>>` 校验内层业务对象，错误消息带行号聚合抛出。回归：sample E2E 用真实 Hibernate Validator（缺 `ExcelVo.date` 必填列）验证拒绝
 - **jevokit-excel 解析语义修正与校验补齐**：
   1. **Excel 读取器替换 + 格式覆盖（新增 `SheetRowReader`）**：hutool `ExcelUtil.readBySax`（5.8.46）把 sheet 的 "rId 序号 - 1" 当作工作表下标过滤行，隐含 "rId1 = 第一个 sheet" 假设——仅对 Excel/WPS 生成的文件成立；POI 等程序生成的 xlsx（rId1=sharedStrings、rId3=sheet1）序号减一后与行过滤下标对不上，**整表 0 行、不抛异常**（生产数据处理类风险：拿到空列表而非报错）。新读取器按文件头分流：xlsx 走 POI 官方 SAX、按 `xl/worksheets/sheetN.xml` 序定位（共享字符串/内联文本/公式缓存值/布尔/错误值/1904 日期系统；全空行跳过、缺 r 属性按顺序顺延），xls（97-2003）仍委托 hutool `Excel03SaxReader`（该格式无上述问题，行为与替换前一致，**xls 导入能力不回退**）
   2. **`valueConvert` 重写**：数值列统一走 BigDecimal 精确转换（Integer/Long/Short/Byte 溢出或小数损失即抛，不再静默截断）；BigDecimal 采用最短字面量语义（`123.0` 归一为 `123`）；数值文本支持 Boolean/枚举/日期解析；String 目标统一 trim（Excel 文本首尾空格为录入噪声，与环境变量的刻意空格语义不同）
-  3. **`@Valid` 校验真正生效**：此前类注释承诺"@NotNull 等校验随绑定生效"但实现缺失——现参数同时标注 `@Valid` 时经 `WebDataBinderFactory` 绑定并校验，错误消息聚合成一条 `ExcelException`（未标注 `@Valid` 行为不变，兼容存量）
+  3. `@Valid` 校验补齐（对集合元素的实际修正见本节上方的逐行校验条目）
   4. 行级定位异常不再被 `catch (Exception e)` 二次包装成"仅 cause 消息"，定位字段直达调用方
 
 - **jevokit-api `JSecureUploadGuard` 在 actuator 环境下双映射 NoUnique 启动失败（3.5.3.0 引入）**：上传裸奔检测防线按具体类型 `RequestMappingHandlerMapping` 注入 ObjectProvider 并在启动尾期 `ifAvailable`——actuator 环境下 `controllerEndpointHandlerMapping` 亦为该类型子类，双命中抛 `NoUniqueBeanDefinitionException`。修复为注入 BeanFactory 按**标准 bean 名** `requestMappingHandlerMapping` 精确获取（子类 bean 不再参与匹配；无 Web 环境该名不存在时跳过，原语义保留）。该问题在 3.5.3.0/3.5.3.1 期间被 desHelper 循环环遮挡未暴露，环修复（3.5.3.2）后启动前进至此处才显现。回归：双同类型映射 bean 并存场景按名取、防线检出能力不降（模块 171 用例）

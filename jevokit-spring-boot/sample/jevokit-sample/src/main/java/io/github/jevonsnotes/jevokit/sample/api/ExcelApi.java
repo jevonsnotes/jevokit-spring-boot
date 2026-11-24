@@ -5,9 +5,11 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import io.github.jevonsnotes.jevokit.core.annotation.EmptyRows;
 import io.github.jevonsnotes.jevokit.core.annotation.Excel;
 import io.github.jevonsnotes.jevokit.core.exception.ExcelException;
 import io.github.jevonsnotes.jevokit.core.lang.ApiResponse;
+import io.github.jevonsnotes.jevokit.excel.vo.ExcelRow;
 import io.github.jevonsnotes.jevokit.sample.vo.ExcelVo;
 
 import jakarta.validation.Valid;
@@ -50,6 +52,20 @@ public class ExcelApi {
     public ApiResponse importExcelGuarded(
             @Excel(ignoreRows = 1, maxSize = "5MB", accept = "xlsx") @Valid List<ExcelVo> file1){
         return ApiResponse.ok("rows=" + file1.size());
+    }
+
+    @RequestMapping("importExcelWithRowNum")
+    /**
+    * ExcelRow 行号演示：参数声明为 List&lt;ExcelRow&lt;ExcelVo&gt;&gt; 时自动塞入 Excel 视觉行号
+    * （1 基，含被 ignoreRows 跳过的表头）；声明为 List&lt;ExcelVo&gt; 则不带行号（其余端点保持不变）。
+    * emptyRows 演示显式写法（TRIM_TRAILING 即默认策略：只去掉最后一个有数据的行之后的空行）。
+    * @param rows 行对象 + 行号
+    * @return 行数与首条数据行号
+    */
+    public ApiResponse importExcelWithRowNum(
+            @Excel(ignoreRows = 1, emptyRows = EmptyRows.TRIM_TRAILING) List<ExcelRow<ExcelVo>> rows){
+        String first = rows.isEmpty() ? "-" : String.valueOf(rows.get(0).getRowNum());
+        return ApiResponse.ok("rows=" + rows.size() + ", firstRow=" + first);
     }
 
     @ExceptionHandler(ExcelException.class)

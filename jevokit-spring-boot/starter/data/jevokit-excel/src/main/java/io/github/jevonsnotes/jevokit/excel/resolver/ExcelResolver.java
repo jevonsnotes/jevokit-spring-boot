@@ -3,7 +3,6 @@ package io.github.jevonsnotes.jevokit.excel.resolver;
 import cn.hutool.core.collection.CollectionUtil;
 import cn.hutool.core.date.DateUtil;
 import cn.hutool.core.date.DateTime;
-import cn.hutool.core.exceptions.UtilException;
 import cn.hutool.core.util.ReflectUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONUtil;
@@ -12,15 +11,18 @@ import org.apache.commons.io.IOUtils;
 import org.springframework.beans.BeanUtils;
 import org.springframework.core.MethodParameter;
 import org.springframework.http.MediaType;
-import org.springframework.validation.BindingResult;
+import org.springframework.validation.DataBinder;
+import org.springframework.validation.Errors;
 import org.springframework.web.bind.support.WebDataBinderFactory;
 import org.springframework.web.context.request.NativeWebRequest;
 import org.springframework.web.method.support.HandlerMethodArgumentResolver;
 import org.springframework.web.method.support.ModelAndViewContainer;
+import io.github.jevonsnotes.jevokit.core.annotation.EmptyRows;
 import io.github.jevonsnotes.jevokit.core.annotation.Excel;
 import io.github.jevonsnotes.jevokit.core.exception.ExcelException;
 import io.github.jevonsnotes.jevokit.core.util.FieldUtil;
 import io.github.jevonsnotes.jevokit.excel.util.ExcelUploadGuard;
+import io.github.jevonsnotes.jevokit.excel.vo.ExcelRow;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.Part;
@@ -55,7 +57,8 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
     @Override
     /**
     * 解析绑定：multipart 文件按 @BeanField 列序展开为 List&lt;T&gt;，JSON 数组请求体同样绑定；
-    * 参数同时标注 {@code @Valid} 时校验随绑定生效（仅注解形态触发）。
+    * 泛型支持 {@code List<T>} 与 {@code List<ExcelRow<T>>}（后者自动填充 Excel 视觉行号）；
+    * 参数同时标注 {@code @Valid} 时校验随绑定生效（逐行校验，错误聚合抛出）。
     * @param parameter 目标参数
     * @param modelAndViewContainer 视图容器（未参与）
     * @param webRequest 当前请求
@@ -69,21 +72,19 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
         try {
             HttpServletRequest request = webRequest.getNativeRequest(HttpServletRequest.class);
             log.debug(msgTemplate,request.getServletPath());
-            Type actualType = getActualType(parameter);
+            BindingTarget target = resolveBindingTarget(parameter);
             int firstRowNum = excel.ignoreRows();
-            List<?> vos = new ArrayList<>();
+            List<Object> vos = new ArrayList<>();
 
             if(request.getContentType().contains(MediaType.APPLICATION_JSON_VALUE)){
                 String jsonStr = IOUtils.toString(request.getInputStream(), CHARSET);
-                vos = JSONUtil.toList(JSONUtil.parseArray(jsonStr), (Class<? extends Object>) actualType);
-                if(vos.size() > firstRowNum){
-                    vos = vos.subList(firstRowNum,vos.size());
-                } else {
-                    vos.clear();
+                List<?> parsed = JSONUtil.toList(JSONUtil.parseArray(jsonStr), target.rowClass);
+                // JSON 无 Excel 行号：行号取数组序号（1 基），ignoreRows 语义与 multipart 一致
+                for (int i = firstRowNum; i < parsed.size(); i++) {
+                    vos.add(target.wrap(parsed.get(i), i + 1));
                 }
             } else if(request.getContentType().contains(MediaType.MULTIPART_FORM_DATA_VALUE)) {
-                List<List<Object>> rows = new ArrayList<>();
-                List<Integer> visualRowNumbers = new ArrayList<>();   // Excel 视觉行号（1 基，随行收集供行级定位）
+                List<RowData> collected = new ArrayList<>();
                 Collection<Part> parts = request.getParts();
                 Part part = null;
                 if (CollectionUtil.isNotEmpty(parts)) {
@@ -103,41 +104,18 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
                     // 生成的 xlsx 会误读 sharedStrings——静默 0 行，故不用；见 SheetRowReader 类注释）
                     SheetRowReader.read(part.getInputStream(), excel.sheet(), (rowIndex, rowCells) -> {
                         if (rowIndex >= firstRowNum) {
-                            rows.add(rowCells);
-                            visualRowNumbers.add((int) (rowIndex + 1));
+                            collected.add(new RowData((int) (rowIndex + 1), rowCells));
                         }
                     });
-                    for (int i = 0; i < rows.size(); i++) {
-                        List<Object> row = rows.get(i);
-                        int visualRowNum = visualRowNumbers.get(i);
-                        int counter = 0;
-                        Class<?> clazz = ((Class<?>) actualType);
-                        Object o = BeanUtils.instantiateClass(clazz);
-                        List<Field> orderDeclaredField = FieldUtil.getOrderDeclaredField((Class<? extends Object>) actualType);
-                        for(Field field : orderDeclaredField){
-                            if(counter < row.size()){
-                                int columnIndex = counter;
-                                Object cellValue = row.get(counter++);
-                                try {
-                                    ReflectUtil.setFieldValue(o,field,valueConvert(field,cellValue,excel));
-                                } catch (Exception e) {
-                                    log.error("data parse exception : row[{}] col[{}] field[{}] value[{}]",
-                                            visualRowNum, columnIndex + 1, field.getName(), cellValue);
-                                    // 行级定位：行号为 Excel 视觉行号（1 基）；整单抛语义不变，仅补诊断
-                                    throw new ExcelException("解析失败：行 " + visualRowNum + " 列 " + (columnIndex + 1)
-                                            + " 字段[" + field.getName() + "] 值[" + cellValue + "] 转 "
-                                            + field.getType().getSimpleName() + " 失败：" + e.getMessage(),
-                                            visualRowNum, columnIndex + 1, field.getName(), cellValue);
-                                }
-                            }
-                        }
-                        CollectionUtil.addAll(vos,o);
+                    // 空行策略（默认 TRIM_TRAILING：只去掉最后一个有数据的行之后的空行）
+                    for (RowData row : applyEmptyRowsPolicy(collected, excel.emptyRows())) {
+                        vos.add(bindRow(target, row, excel));
                     }
                 }
             } else {
                 throw new ExcelException("unsupported contentType: "+request.getContentType()+"! Allowed is "+ MediaType.APPLICATION_JSON_VALUE +" and "+MediaType.MULTIPART_FORM_DATA_VALUE+".");
             }
-            // 校验随绑定生效：参数同时标注 @Valid 时触发 Bean Validation（仅注解形态，不破坏现状）
+            // 校验随绑定生效：参数同时标注 @Valid 时逐行触发 Bean Validation（仅注解形态）
             validateIfAnnotated(parameter, webDataBinderFactory, webRequest, vos);
             return vos;
         } catch (ExcelException e) {
@@ -166,13 +144,82 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
     }
 
     /**
+     * 空行策略过滤：
+     * <ul>
+     *   <li>{@link EmptyRows#TRIM_TRAILING}（默认）：去掉最后一个有数据行之后的空行，中间空行保留；</li>
+     *   <li>{@link EmptyRows#DROP_ALL}：去掉所有空行；</li>
+     *   <li>{@link EmptyRows#KEEP_ALL}：全部保留。</li>
+     * </ul>
+     * "空行"指文件里存在但没有数据值的行（仅格式的空白行也算；文件里根本不存在的行不合成）。
+     */
+    private List<RowData> applyEmptyRowsPolicy(List<RowData> rows, EmptyRows policy) {
+        EmptyRows effective = policy == null ? EmptyRows.TRIM_TRAILING : policy;
+        if (effective == EmptyRows.KEEP_ALL) {
+            return rows;
+        }
+        if (effective == EmptyRows.DROP_ALL) {
+            List<RowData> kept = new ArrayList<>(rows.size());
+            for (RowData row : rows) {
+                if (!isEmptyRow(row)) {
+                    kept.add(row);
+                }
+            }
+            return kept;
+        }
+        int last = rows.size() - 1;
+        while (last >= 0 && isEmptyRow(rows.get(last))) {
+            last--;
+        }
+        return new ArrayList<>(rows.subList(0, last + 1));
+    }
+
+    /** 空行判定：无单元格，或全部单元格为空值/空白文本。 */
+    private static boolean isEmptyRow(RowData row) {
+        for (Object value : row.cells) {
+            if (value == null) {
+                continue;
+            }
+            if (!(value instanceof String) || !((String) value).trim().isEmpty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 单行绑定：按 @BeanField 列序写字段，失败抛带行/列/字段/值定位的异常。 */
+    private Object bindRow(BindingTarget target, RowData row, Excel excel) {
+        Class<?> clazz = target.rowClass;
+        Object o = BeanUtils.instantiateClass(clazz);
+        List<Field> orderDeclaredField = FieldUtil.getOrderDeclaredField((Class<? extends Object>) clazz);
+        int counter = 0;
+        for (Field field : orderDeclaredField) {
+            if (counter < row.cells.size()) {
+                int columnIndex = counter;
+                Object cellValue = row.cells.get(counter++);
+                try {
+                    ReflectUtil.setFieldValue(o, field, valueConvert(field, cellValue, excel));
+                } catch (Exception e) {
+                    log.error("data parse exception : row[{}] col[{}] field[{}] value[{}]",
+                            row.rowNum, columnIndex + 1, field.getName(), cellValue);
+                    // 行级定位：行号为 Excel 视觉行号（1 基）；整单抛语义不变，仅补诊断
+                    throw new ExcelException("解析失败：行 " + row.rowNum + " 列 " + (columnIndex + 1)
+                            + " 字段[" + field.getName() + "] 值[" + cellValue + "] 转 "
+                            + field.getType().getSimpleName() + " 失败：" + e.getMessage(),
+                            row.rowNum, columnIndex + 1, field.getName(), cellValue);
+                }
+            }
+        }
+        return target.wrap(o, row.rowNum);
+    }
+
+    /**
      * 值转换。
      * <p>语义要点：
      * <ul>
      *   <li>Date 列：SAX 读取器给出的 Date 为 JVM 时区口径；{@code excel.timezone()} 非空时先做
-     *       "墙钟重锚"（取本地区墙钟字段、按目标区重建 instant，见 {@link #reanchorDate}），下游
-     *       String/Long 转换均基于重锚后的时刻；Date→String 按 {@code excel.datePattern()}（缺省
-     *       yyyy-MM-dd HH:mm:ss）格式化。</li>
+     *       "墙钟重锚"（取本地区墙钟字段、按目标区重建 instant，见 {@link #reanchorDate}）——
+     *       重锚在提前返回**之前**执行，Date→Date（主场景）与 Date→String/Long 一致生效；
+     *       Date→String 按 {@code excel.datePattern()}（缺省 yyyy-MM-dd HH:mm:ss）格式化。</li>
      *   <li>数值列：SAX 读取器统一给出 Number（整数列 Long、含小数列 Double）。转全部 Number 目标
      *       类型（Integer/Long/Short/Byte 经 BigDecimal 中转的 exact 转换，溢出/精度损失即抛）；
      *       BigDecimal 走 {@code BigDecimal.valueOf(number.doubleValue()).stripTrailingZeros()}，
@@ -192,15 +239,19 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
         if(cellValue == null){
             return null;
         }
+        // Date 列：timezone 墙钟重锚必须在提前返回之前——Date→Date 否则被 isAssignableFrom 短路，
+        // 重锚永远走不到（只对 Date→String/Long 生效）
+        if(cellValue instanceof Date && StrUtil.isNotBlank(excel.timezone())){
+            cellValue = reanchorDate((Date) cellValue, excel.timezone());
+        }
         // String 目标不提前返回：必须经过下方 trim（Excel 文本首尾空格为录入噪声）
         if(!(cellValue instanceof String) && !(cellValue instanceof Boolean) && type.isAssignableFrom(cellValue.getClass())){
             return cellValue;
         }
 
-        // Date 列：timezone 墙钟重锚（重锚后 instant 的墙钟字段按目标区表达）
+        // Date 列：已重锚（如配置），此处不再二次重锚
         if(cellValue instanceof Date){
-            Date date = StrUtil.isNotBlank(excel.timezone())
-                    ? reanchorDate((Date) cellValue, excel.timezone()) : (Date) cellValue;
+            Date date = (Date) cellValue;
             if(String.class.isAssignableFrom(type)){
                 return StrUtil.isNotBlank(excel.datePattern())
                         ? DateUtil.format(date, excel.datePattern())
@@ -304,29 +355,64 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
         return new DateTime(wall.atZone(targetZone).toInstant().toEpochMilli());
     }
 
-    /** 行对象列表校验：参数同时标注 {@code @Valid} 时按 Bean Validation 校验（错误聚合抛出）。 */
+    /**
+     * 行对象列表校验：参数同时标注 {@code @Valid} 时逐行做 Bean Validation（错误聚合抛出）。
+     * <p>逐行校验（而非对 List 整体 validate）的原因：Bean Validation 不会自动级联集合元素，
+     * 整体校验对 {@code @NotNull} 等元素约束是空操作；{@code ExcelRow<T>} 形态取内层业务对象校验，
+     * 错误消息带 Excel 行号前缀。
+     */
     private void validateIfAnnotated(MethodParameter parameter, WebDataBinderFactory webDataBinderFactory,
-                                     NativeWebRequest webRequest, Object vos) throws Exception {
+                                     NativeWebRequest webRequest, List<Object> vos) throws Exception {
         if (webDataBinderFactory == null || !parameter.hasParameterAnnotation(Valid.class)) {
             return;
         }
         // objectName 不能为空：未带 -parameters 编译时 getParameterName() 为 null，用固定名兜底
-        String objectName = StrUtil.blankToDefault(parameter.getParameterName(), "excelList");
-        org.springframework.validation.DataBinder binder =
-                webDataBinderFactory.createBinder(webRequest, vos, objectName);
-        binder.validate();
-        BindingResult bindingResult = binder.getBindingResult();
-        // 校验错误聚合抛出：与"整单抛"语义一致，错误消息为各字段校验提示拼接
-        if (bindingResult.hasErrors()) {
-            String msg = bindingResult.getAllErrors().stream()
-                    .map(err -> err.getDefaultMessage())
-                    .collect(java.util.stream.Collectors.joining("； "));
-            throw new ExcelException("数据校验不通过：" + msg);
+        String baseName = StrUtil.blankToDefault(parameter.getParameterName(), "excelList");
+        List<String> messages = new ArrayList<>();
+        for (int i = 0; i < vos.size(); i++) {
+            Object vo = vos.get(i);
+            boolean wrapped = vo instanceof ExcelRow;
+            Object target = wrapped ? ((ExcelRow<?>) vo).getData() : vo;
+            if (target == null) {
+                continue;
+            }
+            DataBinder binder = webDataBinderFactory.createBinder(webRequest, target, baseName + "[" + i + "]");
+            binder.validate();
+            Errors errors = binder.getBindingResult();
+            if (errors.hasErrors()) {
+                String prefix = wrapped ? "行 " + ((ExcelRow<?>) vo).getRowNum() + "：" : "";
+                messages.add(prefix + errors.getAllErrors().stream()
+                        .map(err -> err.getDefaultMessage())
+                        .collect(java.util.stream.Collectors.joining("，")));
+            }
+        }
+        if (!messages.isEmpty()) {
+            // 校验错误聚合抛出：与"整单抛"语义一致
+            throw new ExcelException("数据校验不通过：" + String.join("；", messages));
         }
     }
 
-
-
+    /**
+     * 解析绑定目标：{@code List<T>} 或 {@code List<ExcelRow<T>>}（后者包一层行号）。
+     */
+    private BindingTarget resolveBindingTarget(MethodParameter parameter) {
+        Type actualType = getActualType(parameter);
+        if (actualType instanceof ParameterizedType) {
+            ParameterizedType parameterized = (ParameterizedType) actualType;
+            Type raw = parameterized.getRawType();
+            if (raw instanceof Class && ExcelRow.class.isAssignableFrom((Class<?>) raw)) {
+                Type[] args = parameterized.getActualTypeArguments();
+                if (args.length != 1 || !(args[0] instanceof Class)) {
+                    throw new ExcelException("ExcelRow 泛型声明不规范，应为 List<ExcelRow<业务对象>>");
+                }
+                return new BindingTarget((Class<?>) args[0], true);
+            }
+        }
+        if (!(actualType instanceof Class)) {
+            throw new ExcelException("业务数据类型声明不规范，应为 List<业务对象> 或 List<ExcelRow<业务对象>>");
+        }
+        return new BindingTarget((Class<?>) actualType, false);
+    }
 
     /**
      * 获取
@@ -347,5 +433,32 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
         }
 
         return actualType;
+    }
+
+    /** 一行原始数据：视觉行号（1 基）+ 单元格列表。 */
+    private static final class RowData {
+        private final int rowNum;
+        private final List<Object> cells;
+
+        private RowData(int rowNum, List<Object> cells) {
+            this.rowNum = rowNum;
+            this.cells = cells;
+        }
+    }
+
+    /** 绑定目标：行对象类型 + 是否需要 ExcelRow 包装（List<ExcelRow<T>> 形态）。 */
+    private static final class BindingTarget {
+        private final Class<?> rowClass;
+        private final boolean wrapped;
+
+        private BindingTarget(Class<?> rowClass, boolean wrapped) {
+            this.rowClass = rowClass;
+            this.wrapped = wrapped;
+        }
+
+        /** 按声明形态产出最终元素（wrapped 时附带行号）。 */
+        private Object wrap(Object row, int rowNum) {
+            return wrapped ? new ExcelRow<>(row, rowNum) : row;
+        }
     }
 }

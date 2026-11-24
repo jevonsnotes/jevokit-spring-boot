@@ -44,8 +44,9 @@ import java.util.regex.Pattern;
  *   <li>布尔 cell → Boolean</li>
  *   <li>数值 cell：按样式判定日期格式 → Date；否则整数 → Long、含小数 → Double</li>
  *   <li>错误 cell → 错误文本（如 #DIV/0!）；公式取缓存值（数值/字符串）</li>
- *   <li>全空行（含仅格式的空白单元格行）跳过；行内空 cell 以 null 占位（稀疏单元格按引用列号
- *       对齐，行尾空占位裁掉；单元格缺 r 属性时按出现顺序顺延列号）</li>
+ *   <li>逐行回调（含仅格式的空白行，空行是否保留由 {@code @Excel(emptyRows)} 决定）；
+ *       行内空 cell 以 null 占位（稀疏单元格按引用列号对齐，行尾空占位裁掉；
+ *       单元格缺 r 属性时按出现顺序顺延列号）</li>
  *   <li>日期 cell 遵循工作簿的 1904 日期系统（{@code <workbookPr date1904>}）</li>
  * </ul>
  */
@@ -194,7 +195,6 @@ final class SheetRowReader {
         private boolean inValue;   // 仅累积 <v>（值）与内联 <t>（文本）内容，跳过 <f> 公式串
         private int lastColumn = -1;   // 当前行已出现的最大列号（cell 缺 r 属性时顺延）
         private int cellColumn = -1;
-        private boolean rowHasValue;   // 行内是否出现过非空值（全空行跳过）
 
         SheetHandler(Styles styles, ReadOnlySharedStringsTable strings,
                      boolean use1904DateSystem, RowConsumer rowConsumer) {
@@ -212,7 +212,6 @@ final class SheetRowReader {
                 rowIndex = StrUtil.isBlank(r) ? rowIndex + 1 : Long.parseLong(r) - 1;
                 rowCells = new ArrayList<>();
                 lastColumn = -1;
-                rowHasValue = false;
             } else if ("c".equals(qName)) {
                 inCell = true;
                 text.setLength(0);
@@ -249,17 +248,13 @@ final class SheetRowReader {
                     rowCells.add(null);
                 }
                 rowCells.set(cellColumn, value);
-                if (value != null) {
-                    rowHasValue = true;
-                }
             } else if ("row".equals(qName) && rowCells != null) {
-                if (rowHasValue) {   // 全空行（含仅格式的空白单元格行）跳过
-                    int last = rowCells.size() - 1;
-                    while (last >= 0 && rowCells.get(last) == null) {
-                        last--;   // 去掉尾部空占位
-                    }
-                    rowConsumer.accept(rowIndex, new ArrayList<>(rowCells.subList(0, last + 1)));
+                // 空行是否保留由 @Excel(emptyRows) 在解析层决定，读取层逐行回调（仅格式的空白行也回调）
+                int last = rowCells.size() - 1;
+                while (last >= 0 && rowCells.get(last) == null) {
+                    last--;   // 去掉尾部空占位（单元格列占位，与空行策略无关）
                 }
+                rowConsumer.accept(rowIndex, new ArrayList<>(rowCells.subList(0, last + 1)));
                 rowCells = null;
             }
         }

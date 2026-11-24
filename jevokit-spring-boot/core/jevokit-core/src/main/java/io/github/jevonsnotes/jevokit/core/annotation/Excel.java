@@ -62,4 +62,15 @@ public @interface Excel {
      * 均先于解析执行。
      */
     String[] accept() default {};
+
+    /**
+     * 空行处理策略（可选，默认 {@link EmptyRows#TRIM_TRAILING}）："空行"指文件里存在但没有
+     * 数据值的行（仅格式的空白行也算；文件里根本不存在的行不合成）。
+     * <ul>
+     *   <li>{@link EmptyRows#TRIM_TRAILING}：去掉最后一个有数据的行之后的空行，中间空行保留（默认）；</li>
+     *   <li>{@link EmptyRows#DROP_ALL}：去掉所有空行；</li>
+     *   <li>{@link EmptyRows#KEEP_ALL}：全部保留。</li>
+     * </ul>
+     */
+    EmptyRows emptyRows() default EmptyRows.TRIM_TRAILING;
 }
