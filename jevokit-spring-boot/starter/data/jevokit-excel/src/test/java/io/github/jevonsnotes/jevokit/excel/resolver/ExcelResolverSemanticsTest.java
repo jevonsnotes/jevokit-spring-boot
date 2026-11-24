@@ -3,6 +3,8 @@ package io.github.jevonsnotes.jevokit.excel.resolver;
 import cn.hutool.core.io.FileUtil;
 import io.github.jevonsnotes.jevokit.core.annotation.Excel;
 import io.github.jevonsnotes.jevokit.core.exception.ExcelException;
+import io.github.jevonsnotes.jevokit.core.annotation.EmptyRows;
+import io.github.jevonsnotes.jevokit.excel.vo.ExcelRow;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.Part;
 import org.apache.poi.common.usermodel.HyperlinkType;
@@ -83,6 +85,11 @@ class ExcelResolverSemanticsTest {
         private String col2;
     }
 
+    /** 单个 Date 字段（Date→Date 重锚主场景）。 */
+    public static class DateOnlyRow {
+        private Date day;
+    }
+
     /** 基本类型字段（int/double/boolean）与 Boolean→String。 */
     public static class PrimitiveRow {
         private int id;          // 0 数值列 → int
@@ -104,6 +111,12 @@ class ExcelResolverSemanticsTest {
         public void m8(@Excel(maxSize = "1KB") List<SimpleRow> rows) { }
         public void m9(@Excel(accept = "xlsx") List<SimpleRow> rows) { }
         public void m10(@Excel(maxSize = "oops") List<SimpleRow> rows) { }
+        public void m11(@Excel(timezone = "UTC", datePattern = "yyyy-MM-dd") List<DateOnlyRow> rows) { }
+        public void m12(@Excel List<DateOnlyRow> rows) { }
+        public void m13(@Excel(emptyRows = EmptyRows.DROP_ALL) List<SimpleRow> rows) { }
+        public void m14(@Excel(emptyRows = EmptyRows.KEEP_ALL) List<SimpleRow> rows) { }
+        public void m15(@Excel(ignoreRows = 1) List<ExcelRow<SimpleRow>> rows) { }
+        public void m16(@Excel(ignoreRows = 1) @javax.validation.Valid List<ExcelRow<SimpleRow>> rows) { }
     }
 
     // ───────────────── xlsx 构造器 ─────────────────
@@ -388,6 +401,122 @@ class ExcelResolverSemanticsTest {
         assertThat(row.text).as("xls 文本列 trim").isEqualTo("xls row");
         assertThat(row.count).as("xls 数值列 → Integer").isEqualTo(7);
         assertThat(row.amount).as("xls 小数列 → BigDecimal 最短字面量").isEqualByComparingTo("12.5");
+    }
+
+    // ───────────────── Date→Date 重锚（提前返回短路回归） ─────────────────
+
+    @Test
+    @DisplayName("Date→Date：timezone 重锚对 Date 目标字段同样生效（此前被提前返回短路）")
+    void dateReanchorAppliesToDateTarget() throws Exception {
+        java.util.Calendar c = java.util.Calendar.getInstance();
+        c.set(2026, java.util.Calendar.JANUARY, 1, 0, 0, 0);
+        c.set(java.util.Calendar.MILLISECOND, 0);
+        Date wallLocalMidnight = c.getTime();
+        writeWorkbook(wb -> {
+            Sheet sheet = wb.getSheetAt(0);
+            Cell dateCell = sheet.createRow(0).createCell(0);
+            CellStyle dateStyle = wb.createCellStyle();
+            dateStyle.setDataFormat(wb.createDataFormat().getFormat("yyyy-mm-dd hh:mm:ss"));
+            dateCell.setCellValue(wallLocalMidnight);
+            dateCell.setCellStyle(dateStyle);
+        });
+        DateOnlyRow anchored = (DateOnlyRow) resolve("m11").get(0);
+        ZonedDateTime expected = LocalDateTime.of(2026, Month.JANUARY, 1, 0, 0)
+                .atZone(java.time.ZoneId.of("UTC"));
+        assertThat(anchored.day.getTime()).as("重锚到 UTC 同一墙钟").isEqualTo(expected.toInstant().toEpochMilli());
+
+        // 未配置 timezone：保持 JVM 时区口径（行为不变）
+        writeWorkbook(wb -> {
+            Sheet sheet = wb.getSheetAt(0);
+            Cell dateCell = sheet.createRow(0).createCell(0);
+            CellStyle dateStyle = wb.createCellStyle();
+            dateStyle.setDataFormat(wb.createDataFormat().getFormat("yyyy-mm-dd hh:mm:ss"));
+            dateCell.setCellValue(wallLocalMidnight);
+            dateCell.setCellStyle(dateStyle);
+        });
+        DateOnlyRow plain = (DateOnlyRow) resolve("m12").get(0);
+        assertThat(plain.day.getTime()).as("无 timezone 不重锚").isEqualTo(wallLocalMidnight.getTime());
+    }
+
+    // ───────────────── 空行策略 ─────────────────
+
+    @Test
+    @DisplayName("空行策略：默认 TRIM_TRAILING 去尾部空行保留中间空行；DROP_ALL 全去；KEEP_ALL 全留")
+    void emptyRowsPolicies() throws Exception {
+        writeWorkbook(wb -> {
+            Sheet sheet = wb.getSheetAt(0);
+            CellStyle style = wb.createCellStyle();
+            sheet.createRow(0).createCell(0).setCellValue("a");
+            sheet.createRow(1).createCell(0).setCellStyle(style);  // 中间空行（仅格式）
+            sheet.createRow(2).createCell(0).setCellValue("b");
+            sheet.createRow(3).createCell(0).setCellStyle(style);  // 尾部空行
+            sheet.createRow(4).createCell(0).setCellStyle(style);  // 尾部空行
+        });
+        // 默认：中间空行保留（得到全空对象），尾部两行去掉 → 3 行
+        List<?> defaults = resolve("m4");
+        assertThat(defaults).hasSize(3);
+        assertThat(((SimpleRow) defaults.get(1)).col1).as("中间空行保留（全空对象）").isNull();
+        // DROP_ALL：中间与尾部空行都去掉 → 2 行
+        List<?> dropAll = resolve("m13");
+        assertThat(dropAll).hasSize(2);
+        assertThat(((SimpleRow) dropAll.get(0)).col1).isEqualTo("a");
+        assertThat(((SimpleRow) dropAll.get(1)).col1).isEqualTo("b");
+        // KEEP_ALL：5 行
+        assertThat(resolve("m14")).hasSize(5);
+    }
+
+    // ───────────────── ExcelRow：行号包装 ─────────────────
+
+    @Test
+    @DisplayName("List<ExcelRow<T>>：自动塞入 Excel 视觉行号（1 基，含 ignoreRows 跳过的表头）")
+    void excelRowCarriesVisualRowNumber() throws Exception {
+        writeWorkbook(wb -> {
+            Sheet sheet = wb.getSheetAt(0);
+            CellStyle style = wb.createCellStyle();
+            sheet.createRow(0).createCell(0).setCellValue("header");
+            sheet.createRow(1).createCell(0).setCellValue("v1");
+            sheet.createRow(2).createCell(0).setCellStyle(style);  // 中间空行
+            sheet.createRow(3).createCell(0).setCellValue("v2");
+        });
+        List<?> rows = resolve("m15");
+        assertThat(rows).hasSize(3);
+        ExcelRow<?> first = (ExcelRow<?>) rows.get(0);
+        assertThat(first.getRowNum()).as("表头占第 1 行，首条数据为第 2 行").isEqualTo(2);
+        assertThat(((SimpleRow) first.getData()).col1).isEqualTo("v1");
+        ExcelRow<?> blank = (ExcelRow<?>) rows.get(1);
+        assertThat(blank.getRowNum()).isEqualTo(3);
+        assertThat(blank.getData()).as("空行也包行对象（全空）").isNotNull();
+        assertThat(((SimpleRow) blank.getData()).col1).isNull();
+        ExcelRow<?> last = (ExcelRow<?>) rows.get(2);
+        assertThat(last.getRowNum()).isEqualTo(4);
+    }
+
+    @Test
+    @DisplayName("ExcelRow + @Valid：校验内层业务对象，错误消息带 Excel 行号")
+    void excelRowValidationUsesInnerObject() throws Exception {
+        org.springframework.web.bind.support.WebBindingInitializer initializer = binder ->
+                binder.setValidator(new org.springframework.validation.Validator() {
+                    @Override
+                    public boolean supports(Class<?> clazz) {
+                        return true;
+                    }
+
+                    @Override
+                    public void validate(Object target, org.springframework.validation.Errors errors) {
+                        errors.reject("invalid", "测试校验失败");
+                    }
+                });
+        org.springframework.web.bind.support.DefaultDataBinderFactory factory =
+                new org.springframework.web.bind.support.DefaultDataBinderFactory(initializer);
+        writeWorkbook(wb -> {
+            Sheet sheet = wb.getSheetAt(0);
+            sheet.createRow(0).createCell(0).setCellValue("header");
+            sheet.createRow(1).createCell(0).setCellValue("v1");
+        });
+        assertThatThrownBy(() -> resolveWithBinder("m16", factory))
+                .isInstanceOf(ExcelException.class)
+                .as("错误消息带行号（首条数据为第 2 行）")
+                .hasMessageContaining("行 2：");
     }
 
     // ───────────────── 声明式上传防护：@Excel(maxSize/accept) ─────────────────

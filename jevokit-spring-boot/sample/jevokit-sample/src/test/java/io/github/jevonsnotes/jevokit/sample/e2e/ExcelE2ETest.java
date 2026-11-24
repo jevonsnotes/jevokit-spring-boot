@@ -15,8 +15,12 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
 import org.springframework.test.web.servlet.result.MockMvcResultHandlers;
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers;
+import org.apache.poi.ss.usermodel.Row;
+import org.apache.poi.ss.usermodel.Sheet;
+import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import io.github.jevonsnotes.jevokit.sample.JevokitSampleApplication;
 
+import java.io.ByteArrayOutputStream;
 import java.net.URL;
 
 import static org.hamcrest.Matchers.containsString;
@@ -74,6 +78,46 @@ class ExcelE2ETest {
                 .getResponse()
                 .getContentAsString();
         log.info("excel import response {}", content);
+    }
+
+    @Test
+    @DisplayName("ExcelRow 形态：返回真实行号（首条数据为第 2 行，表头占第 1 行）")
+    void importWithRowNumber() throws Exception {
+        mockMvc.perform(MockMvcRequestBuilders
+                        .multipart("/excel/importExcelWithRowNum")
+                        .part(part("file1", "importExcel.xlsx", templateBytes(), XLSX_MIME))
+                        .contentType(MediaType.MULTIPART_FORM_DATA_VALUE))
+                .andExpect(MockMvcResultMatchers.status().isOk())
+                .andExpect(MockMvcResultMatchers.jsonPath("$.status").value(0))
+                .andExpect(MockMvcResultMatchers.jsonPath("$.data", containsString("firstRow=2")));
+    }
+
+    @Test
+    @DisplayName("@Valid 校验真正生效：缺少必填列（date）→ status=-1，消息含数据校验不通过")
+    void validAnnotationRejectsMissingRequiredColumn() throws Exception {
+        byte[] xlsx;
+        try (XSSFWorkbook wb = new XSSFWorkbook();
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet sheet = wb.createSheet("sheet0");
+            Row header = sheet.createRow(0);
+            header.createCell(0).setCellValue("pkey");
+            header.createCell(1).setCellValue("handlerCode");
+            header.createCell(2).setCellValue("policyNo");
+            header.createCell(3).setCellValue("date");
+            Row row = sheet.createRow(1);
+            row.createCell(0).setCellValue(1);
+            row.createCell(1).setCellValue("H1");
+            row.createCell(2).setCellValue("P1");   // date 列缺失（@NotNull）
+            wb.write(out);
+            xlsx = out.toByteArray();
+        }
+        mockMvc.perform(MockMvcRequestBuilders
+                        .multipart("/excel/importExcel")
+                        .part(part("file1", "missing-date.xlsx", xlsx, XLSX_MIME))
+                        .contentType(MediaType.MULTIPART_FORM_DATA_VALUE))
+                .andExpect(MockMvcResultMatchers.status().isOk())
+                .andExpect(MockMvcResultMatchers.jsonPath("$.status").value(-1))
+                .andExpect(MockMvcResultMatchers.jsonPath("$.message", containsString("数据校验不通过")));
     }
 
     @Test

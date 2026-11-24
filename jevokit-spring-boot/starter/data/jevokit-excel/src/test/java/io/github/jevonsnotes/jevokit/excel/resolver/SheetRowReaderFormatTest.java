@@ -130,21 +130,21 @@ class SheetRowReaderFormatTest {
     }
 
     @Test
-    @DisplayName("全空行跳过：整行无单元格/仅格式空白单元格不产出行，行尾空占位裁掉")
-    void blankRowsSkippedAndTrailingNullsTrimmed() throws Exception {
+    @DisplayName("逐行回调：仅格式的空白行也回调（空行是否保留由解析层 @Excel(emptyRows) 决定），行尾空占位裁掉")
+    void blankRowsReportedAndTrailingNullsTrimmed() throws Exception {
         byte[] bytes;
         try (XSSFWorkbook wb = new XSSFWorkbook()) {
             Sheet sheet = wb.createSheet("S");
             sheet.createRow(0).createCell(0).setCellValue("a");
-            sheet.createRow(1);                                  // 整行无单元格
             CellStyle style = wb.createCellStyle();
-            sheet.createRow(2).createCell(0).setCellStyle(style); // 仅格式的空白单元格
-            sheet.createRow(3).createCell(2).setCellValue("b");   // 稀疏行：A/B 空、C 有值
+            sheet.createRow(1).createCell(0).setCellStyle(style); // 仅格式的空白单元格
+            sheet.createRow(2).createCell(2).setCellValue("b");   // 稀疏行：A/B 空、C 有值
             bytes = toBytes(wb);
         }
         List<ReadRow> rows = read(bytes);
-        assertThat(rows).extracting(r -> r.index).as("只剩有值的行").containsExactly(0L, 3L);
-        assertThat(rows.get(1).cells).as("行尾空占位裁掉").containsExactly(null, null, "b");
+        assertThat(rows).extracting(r -> r.index).as("空行不丢给读取层").containsExactly(0L, 1L, 2L);
+        assertThat(rows.get(1).cells).as("空白行：无数据单元格").isEmpty();
+        assertThat(rows.get(2).cells).as("行尾空占位裁掉").containsExactly(null, null, "b");
     }
 
     @Test
