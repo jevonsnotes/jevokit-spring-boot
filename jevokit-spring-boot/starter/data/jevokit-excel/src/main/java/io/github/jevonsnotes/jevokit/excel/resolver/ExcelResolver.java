@@ -28,6 +28,7 @@ import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.Part;
 import javax.validation.Valid;
 import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.math.BigDecimal;
@@ -408,11 +409,18 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
             Type raw = parameterized.getRawType();
             if (raw instanceof Class && ExcelRow.class.isAssignableFrom((Class<?>) raw)) {
                 Type[] args = parameterized.getActualTypeArguments();
-                if (args.length != 1 || !(args[0] instanceof Class)) {
-                    throw new ExcelException("ExcelRow 泛型声明不规范：应为 List<ExcelRow<业务对象>>（实际："
+                if (args.length != 1) {
+                    throw new ExcelException("ExcelRow 需且仅需一个业务对象泛型：List<ExcelRow<业务对象>>（实际："
                             + actualType.getTypeName() + "）");
                 }
-                return new BindingTarget((Class<?>) args[0], true);
+                if (!(args[0] instanceof Class)) {
+                    // 内层必须是具体业务类：单元格按 @BeanField 列序写字段，Map/通配符/泛型嵌套没有列→键的映射依据
+                    throw new ExcelException("ExcelRow 的内层类型需为具体业务类（按列序绑定字段），"
+                            + "不支持 Map/通配符/泛型嵌套（实际：" + actualType.getTypeName() + "）");
+                }
+                Class<?> inner = (Class<?>) args[0];
+                assertInstantiable(inner);
+                return new BindingTarget(inner, true);
             }
         }
         // 原始写法 List<ExcelRow>（内层未带业务泛型）：若当普通行类型处理，单元格会被绑进包装对象本身
@@ -424,7 +432,27 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
             throw new ExcelException("业务数据类型声明不规范：应为 List<业务对象> 或 List<ExcelRow<业务对象>>（实际："
                     + (actualType == null ? "原始 List，未声明泛型" : actualType.getTypeName()) + "）");
         }
-        return new BindingTarget((Class<?>) actualType, false);
+        Class<?> rowClass = (Class<?>) actualType;
+        assertInstantiable(rowClass);
+        return new BindingTarget(rowClass, false);
+    }
+
+    /**
+     * 行类型必须可实例化：具体类、非集合/Map、有无参构造器。**声明期**校验（空文件也报），
+     * 避免"文件里没有数据行就静默返回空列表、有数据行才报错"的不一致。
+     */
+    private static void assertInstantiable(Class<?> rowClass) {
+        if (Collection.class.isAssignableFrom(rowClass) || Map.class.isAssignableFrom(rowClass)) {
+            throw new ExcelException("行类型需为具体业务类，不支持集合/Map（按列序绑定字段）：" + rowClass.getName());
+        }
+        if (rowClass.isInterface() || Modifier.isAbstract(rowClass.getModifiers())) {
+            throw new ExcelException("行类型无法实例化（需为具体类）：" + rowClass.getName());
+        }
+        try {
+            rowClass.getDeclaredConstructor();
+        } catch (NoSuchMethodException e) {
+            throw new ExcelException("行类型需有无参构造器：" + rowClass.getName());
+        }
     }
 
     /**

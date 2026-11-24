@@ -33,6 +33,7 @@ import java.time.Month;
 import java.time.ZonedDateTime;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -123,6 +124,28 @@ class ExcelResolverSemanticsTest {
         @SuppressWarnings("rawtypes")
         public void m19(@Excel List<ExcelRow> rows) { }          // ExcelRow 未带业务对象泛型
         public void m20(@Excel List<Runnable> rows) { }          // 行类型不可实例化（接口）
+        public void m21(@Excel List<ExcelRow<Map<String, Object>>> rows) { }   // 内层为 Map
+        public void m22(@Excel List<Map<String, Object>> rows) { }             // 行类型为 Map（非 ExcelRow）
+        @SuppressWarnings("rawtypes")
+        public void m23(@Excel List<ExcelRow<List>> rows) { }                   // 内层为原始 List
+    }
+
+    /** 仅有带参构造器的行类型。 */
+    public static class NoCtorRow {
+        private String col;
+        public NoCtorRow(String col) { this.col = col; }
+    }
+
+    /** 抽象行类型。 */
+    public abstract static class AbstractRow {
+        private String col;
+    }
+
+    static class CtorStub {
+        @SuppressWarnings("rawtypes")
+        public void m24(@Excel List<AbstractRow> rows) { }
+        public void m25(@Excel List<NoCtorRow> rows) { }
+        public void m26(@Excel List rows) { }
     }
 
     // ───────────────── xlsx 构造器 ─────────────────
@@ -172,8 +195,10 @@ class ExcelResolverSemanticsTest {
                                       org.springframework.web.bind.support.WebDataBinderFactory binderFactory,
                                       String fileName) throws Exception {
         Method method = null;
-        for (Method m : ControllerStub.class.getDeclaredMethods()) {
-            if (m.getName().equals(stubName)) { method = m; break; }
+        for (Class<?> stubClass : new Class<?>[]{ControllerStub.class, CtorStub.class}) {
+            for (Method m : stubClass.getDeclaredMethods()) {
+                if (m.getName().equals(stubName)) { method = m; break; }
+            }
         }
         if (method == null) {
             throw new IllegalStateException("桩方法不存在：" + stubName);
@@ -549,6 +574,28 @@ class ExcelResolverSemanticsTest {
                 .hasMessageContaining("ExcelRow");
         assertThatThrownBy(() -> resolve("m20")).as("接口类型不可实例化")
                 .hasMessageContaining("无法实例化");
+        assertThatThrownBy(() -> resolve("m21")).as("ExcelRow 内层为 Map")
+                .isInstanceOf(ExcelException.class)
+                .hasMessageContaining("内层类型需为具体业务类");
+        assertThatThrownBy(() -> resolve("m22")).as("行类型为 Map")
+                .hasMessageContaining("业务数据类型声明不规范");
+    }
+
+    @Test
+    @DisplayName("行类型不可实例化：原始 List/抽象类/无无参构造器 → 声明期即报错（空文件也报，不等到有数据行）")
+    void nonInstantiableRowTypesRejectedUpFront() throws Exception {
+        writeWorkbook(wb -> { });                 // 空文件：没有任何数据行
+        for (String stub : new String[]{"m23", "m24", "m25"}) {
+            assertThatThrownBy(() -> resolve(stub))
+                    .as(stub + " 空文件也应报声明错误")
+                    .isInstanceOf(ExcelException.class);
+        }
+        assertThatThrownBy(() -> resolve("m23")).as("ExcelRow<List> 内层为集合")
+                .hasMessageContaining("不支持集合/Map");
+        assertThatThrownBy(() -> resolve("m24")).as("抽象类")
+                .hasMessageContaining("无法实例化");
+        assertThatThrownBy(() -> resolve("m25")).as("无无参构造器")
+                .hasMessageContaining("无参构造器");
     }
 
     // ───────────────── 声明式上传防护：@Excel(maxSize/accept) ─────────────────
