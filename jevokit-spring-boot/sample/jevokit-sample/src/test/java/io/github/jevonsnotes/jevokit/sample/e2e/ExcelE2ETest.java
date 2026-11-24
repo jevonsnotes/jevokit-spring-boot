@@ -121,6 +121,39 @@ class ExcelE2ETest {
     }
 
     @Test
+    @DisplayName("表头名匹配：headerIndex=1 多行表头，按 @ExcelField(name) 绑定（与声明顺序无关）")
+    void importExcelByNameParsesHeaderRow() throws Exception {
+        byte[] xlsx;
+        try (XSSFWorkbook wb = new XSSFWorkbook();
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet sheet = wb.createSheet("sheet0");
+            Row group = sheet.createRow(0);            // 第一行：分组标题
+            group.createCell(0).setCellValue("基础信息");
+            group.createCell(1).setCellValue("基础信息");
+            group.createCell(2).setCellValue("基础信息");
+            Row header = sheet.createRow(1);           // 第二行：列名（headerIndex=1）
+            header.createCell(0).setCellValue("pkey");
+            header.createCell(1).setCellValue("handlerCode");
+            header.createCell(2).setCellValue("policyNo");
+            Row data = sheet.createRow(2);
+            data.createCell(0).setCellValue(1);
+            data.createCell(1).setCellValue("H1");
+            data.createCell(2).setCellValue("P1");
+            wb.write(out);
+            xlsx = out.toByteArray();
+        }
+        mockMvc.perform(MockMvcRequestBuilders
+                        .multipart("/excel/importExcelByName")
+                        .part(part("file1", "byname.xlsx", xlsx, XLSX_MIME))
+                        .contentType(MediaType.MULTIPART_FORM_DATA_VALUE))
+                .andExpect(MockMvcResultMatchers.status().isOk())
+                .andExpect(MockMvcResultMatchers.jsonPath("$.status").value(0))
+                .andExpect(MockMvcResultMatchers.jsonPath("$.data", containsString("rows=1")))
+                .andExpect(MockMvcResultMatchers.jsonPath("$.data", containsString("firstRow=3")))
+                .andExpect(MockMvcResultMatchers.jsonPath("$.data", containsString("pkey=1")));
+    }
+
+    @Test
     @DisplayName("未配置防护的端点（importExcel）：扩展名/MIME 不限，默认行为不变")
     void unguardedImportKeepsDefaultBehavior() throws Exception {
         mockMvc.perform(MockMvcRequestBuilders

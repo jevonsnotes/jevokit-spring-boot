@@ -19,6 +19,7 @@ import org.springframework.web.method.support.HandlerMethodArgumentResolver;
 import org.springframework.web.method.support.ModelAndViewContainer;
 import io.github.jevonsnotes.jevokit.core.annotation.EmptyRows;
 import io.github.jevonsnotes.jevokit.core.annotation.Excel;
+import io.github.jevonsnotes.jevokit.core.annotation.ExcelField;
 import io.github.jevonsnotes.jevokit.core.exception.ExcelException;
 import io.github.jevonsnotes.jevokit.core.util.FieldUtil;
 import io.github.jevonsnotes.jevokit.excel.util.ExcelUploadGuard;
@@ -57,9 +58,10 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
 
     @Override
     /**
-    * 解析绑定：multipart 文件按 @BeanField 列序展开为 List&lt;T&gt;，JSON 数组请求体同样绑定；
-    * 泛型支持 {@code List<T>} 与 {@code List<ExcelRow<T>>}（后者自动填充 Excel 视觉行号）；
-    * 参数同时标注 {@code @Valid} 时校验随绑定生效（逐行校验，错误聚合抛出）。
+    * 解析绑定：multipart 文件按字段声明的列绑定方式展开为 List&lt;T&gt;（@ExcelField name 表头名 &gt;
+    * index 列索引 &gt; order 顺序；全无 name/index 时字段序=列序 1:1 与旧语义一致），JSON 数组请求体
+    * 按 JSON 键与字段名绑定；泛型支持 {@code List<T>} 与 {@code List<ExcelRow<T>>}（后者自动填充
+    * Excel 视觉行号）；参数同时标注 {@code @Valid} 时校验随绑定生效（逐行校验，错误聚合抛出）。
     * @param parameter 目标参数
     * @param modelAndViewContainer 视图容器（未参与）
     * @param webRequest 当前请求
@@ -85,7 +87,6 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
                     vos.add(target.wrap(parsed.get(i), i + 1));
                 }
             } else if(request.getContentType().contains(MediaType.MULTIPART_FORM_DATA_VALUE)) {
-                List<RowData> collected = new ArrayList<>();
                 Collection<Part> parts = request.getParts();
                 Part part = null;
                 if (CollectionUtil.isNotEmpty(parts)) {
@@ -102,15 +103,22 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
                     // 声明式上传防护（可选）：@Excel(maxSize/accept) 配置了才校验，且先于解析执行
                     applyDeclarativeGuard(part, excel);
                     // POI 官方 SAX 流式读取（hutool readBySax 以 rId(n+1) 定位 sheet，对 POI 等程序
-                    // 生成的 xlsx 会误读 sharedStrings——静默 0 行，故不用；见 SheetRowReader 类注释）
-                    SheetRowReader.read(part.getInputStream(), excel.sheet(), (rowIndex, rowCells) -> {
-                        if (rowIndex >= firstRowNum) {
-                            collected.add(new RowData((int) (rowIndex + 1), rowCells));
+                    // 生成的 xlsx 会误读 sharedStrings——静默 0 行，故不用；见 SheetRowReader 类注释）。
+                    // 逐行回调全量收集（含表头行/空行），表头行与数据行的分流由列绑定计划决定
+                    List<RowData> collected = new ArrayList<>();
+                    SheetRowReader.read(part.getInputStream(), excel.sheet(), (rowIndex, rowCells) ->
+                            collected.add(new RowData((int) (rowIndex + 1), rowCells)));
+                    // 列绑定计划：name>index>order；name 模式下 headerIndex 指定表头行（fail-fast 校验）
+                    ColumnPlan plan = buildColumnPlan(target.rowClass, excel, collected);
+                    List<RowData> dataRows = new ArrayList<>(collected.size());
+                    for (RowData row : collected) {
+                        if (row.rowNum - 1 >= plan.firstDataRow) {
+                            dataRows.add(row);
                         }
-                    });
+                    }
                     // 空行策略（默认 TRIM_TRAILING：只去掉最后一个有数据的行之后的空行）
-                    for (RowData row : applyEmptyRowsPolicy(collected, excel.emptyRows())) {
-                        vos.add(bindRow(target, row, excel));
+                    for (RowData row : applyEmptyRowsPolicy(dataRows, excel.emptyRows())) {
+                        vos.add(bindRow(target, row, excel, plan));
                     }
                 }
             } else {
@@ -187,8 +195,8 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
         return true;
     }
 
-    /** 单行绑定：按 @BeanField 列序写字段，失败抛带行/列/字段/值定位的异常。 */
-    private Object bindRow(BindingTarget target, RowData row, Excel excel) {
+    /** 单行绑定：按列绑定计划写字段，失败抛带行/列/字段/值定位的异常。 */
+    private Object bindRow(BindingTarget target, RowData row, Excel excel, ColumnPlan plan) {
         Class<?> clazz = target.rowClass;
         Object o;
         try {
@@ -197,26 +205,151 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
             // 接口/抽象类/无无参构造器：给出可定位的声明错误，而不是把 BeanInstantiationException 原样透出
             throw new ExcelException("行对象无法实例化（需为具体类且有无参构造器）：" + clazz.getName(), e);
         }
-        List<Field> orderDeclaredField = FieldUtil.getOrderDeclaredField((Class<? extends Object>) clazz);
-        int counter = 0;
-        for (Field field : orderDeclaredField) {
-            if (counter < row.cells.size()) {
-                int columnIndex = counter;
-                Object cellValue = row.cells.get(counter++);
-                try {
-                    ReflectUtil.setFieldValue(o, field, valueConvert(field, cellValue, excel));
-                } catch (Exception e) {
-                    log.error("data parse exception : row[{}] col[{}] field[{}] value[{}]",
-                            row.rowNum, columnIndex + 1, field.getName(), cellValue);
-                    // 行级定位：行号为 Excel 视觉行号（1 基）；整单抛语义不变，仅补诊断
-                    throw new ExcelException("解析失败：行 " + row.rowNum + " 列 " + (columnIndex + 1)
-                            + " 字段[" + field.getName() + "] 值[" + cellValue + "] 转 "
-                            + field.getType().getSimpleName() + " 失败：" + e.getMessage(),
-                            row.rowNum, columnIndex + 1, field.getName(), cellValue);
-                }
+        for (Field field : plan.fields) {
+            Integer column = plan.columns.get(field);
+            if (column == null || column >= row.cells.size()) {
+                continue;   // 绑定列在行宽度之外：留默认值（与旧行为一致）
+            }
+            Object cellValue = row.cells.get(column);
+            try {
+                ReflectUtil.setFieldValue(o, field, valueConvert(field, cellValue, excel));
+            } catch (Exception e) {
+                log.error("data parse exception : row[{}] col[{}] field[{}] value[{}]",
+                        row.rowNum, column + 1, field.getName(), cellValue);
+                // 行级定位：行号为 Excel 视觉行号（1 基）、列号为绑定列（1 基）；整单抛语义不变，仅补诊断
+                throw new ExcelException("解析失败：行 " + row.rowNum + " 列 " + (column + 1)
+                        + " 字段[" + field.getName() + "] 值[" + cellValue + "] 转 "
+                        + field.getType().getSimpleName() + " 失败：" + e.getMessage(),
+                        row.rowNum, column + 1, field.getName(), cellValue);
             }
         }
         return target.wrap(o, row.rowNum);
+    }
+
+    /**
+     * 列绑定计划：解析每个字段绑定的列下标（0 基）。优先级 {@code @ExcelField name（表头名）>
+     * index（列索引）> order（顺序填空位）}；全部字段都未配置 name/index 时与旧语义一致
+     * （字段序 = 列序 1:1）。name 模式下表头行由 {@code @Excel(headerIndex)} 指定（默认首行），
+     * 数据行起点 = max(headerIndex+1, ignoreRows)；匹配不到表头、表头重复、显式列被重复绑定
+     * 均 fail-fast 报错。
+     */
+    private ColumnPlan buildColumnPlan(Class<?> rowClass, Excel excel, List<RowData> collected) {
+        List<Field> fields = FieldUtil.getOrderDeclaredField(rowClass);
+        Map<Field, Integer> columns = new LinkedHashMap<>();
+        Map<Integer, Field> columnOwner = new LinkedHashMap<>();
+        boolean anyName = false;
+        for (Field field : fields) {
+            if (StrUtil.isNotBlank(bindingName(field))) {
+                anyName = true;
+                break;
+            }
+        }
+        Map<String, Integer> headerMap = Collections.emptyMap();
+        List<String> headerTexts = Collections.emptyList();
+        int totalRows = collected.isEmpty() ? 0 : collected.get(collected.size() - 1).rowNum;
+        if (anyName) {
+            int headerRowNum = excel.headerIndex() + 1;   // 视觉 1 基
+            RowData headerRow = null;
+            for (RowData row : collected) {
+                if (row.rowNum == headerRowNum) {
+                    headerRow = row;
+                    break;
+                }
+            }
+            if (headerRow == null) {
+                throw new ExcelException("表头行不存在：@Excel(headerIndex = " + excel.headerIndex()
+                        + ") 指向第 " + headerRowNum + " 行，文件共 " + totalRows + " 行");
+            }
+            headerMap = new LinkedHashMap<>();
+            headerTexts = new ArrayList<>();
+            for (int c = 0; c < headerRow.cells.size(); c++) {
+                Object value = headerRow.cells.get(c);
+                if (value == null) {
+                    continue;   // 空表头单元格：不可按名匹配（index/order 字段仍可绑该列）
+                }
+                String text = String.valueOf(value).trim();
+                if (text.isEmpty()) {
+                    continue;
+                }
+                Integer previous = headerMap.put(text, c);
+                if (previous != null) {
+                    throw new ExcelException("表头[" + text + "] 重复：第 " + (previous + 1) + " 列与第 "
+                            + (c + 1) + " 列同名，请修正文件或对重复列改用 @ExcelField(index) 绑定");
+                }
+                headerTexts.add(text);
+            }
+        }
+        // 第一遍：name / index 显式绑定
+        for (Field field : fields) {
+            ExcelField annotation = field.getAnnotation(ExcelField.class);
+            if (annotation == null) {
+                continue;   // 无注解字段：走 order 填空位
+            }
+            String name = annotation.name().trim();
+            int index = annotation.index();
+            if (!name.isEmpty()) {
+                if (index >= 0) {
+                    log.warn("excel field [{}] 同时配置 name 与 index，按 name 匹配（name 优先）", field.getName());
+                }
+                Integer column = headerMap.get(name);
+                if (column == null) {
+                    throw new ExcelException("表头匹配失败：字段[" + field.getName() + "] 声明的表头[" + name
+                            + "] 在表头行（第 " + (excel.headerIndex() + 1) + " 行）中不存在；可用表头（共 "
+                            + headerTexts.size() + " 个）：" + headerPreview(headerTexts));
+                }
+                claim(columns, columnOwner, field, column);
+            } else if (index >= 0) {
+                claim(columns, columnOwner, field, index);
+            }
+        }
+        // 第二遍：order 字段（含无注解字段）按排序依次填未被占用的列
+        int cursor = 0;
+        for (Field field : fields) {
+            if (columns.containsKey(field)) {
+                continue;
+            }
+            while (columnOwner.containsKey(cursor)) {
+                cursor++;
+            }
+            columns.put(field, cursor);
+            columnOwner.put(cursor, field);
+            cursor++;
+        }
+        int firstDataRow = anyName ? Math.max(excel.headerIndex() + 1, excel.ignoreRows()) : excel.ignoreRows();
+        return new ColumnPlan(fields, columns, firstDataRow);
+    }
+
+    /** 字段的 @ExcelField.name（trim；无注解返回空串）。 */
+    private static String bindingName(Field field) {
+        ExcelField annotation = field.getAnnotation(ExcelField.class);
+        return annotation == null ? "" : annotation.name().trim();
+    }
+
+    /** 显式绑定一列；该列已被其他字段绑定时 fail-fast。 */
+    private static void claim(Map<Field, Integer> columns, Map<Integer, Field> columnOwner, Field field, int column) {
+        Field previous = columnOwner.get(column);
+        if (previous != null) {
+            throw new ExcelException("列 " + (column + 1) + " 被重复绑定：字段[" + previous.getName()
+                    + "] 与字段[" + field.getName() + "]，请检查 @ExcelField 的 name/index 配置");
+        }
+        columns.put(field, column);
+        columnOwner.put(column, field);
+    }
+
+    /** 可用表头预览：超过 10 个截断计数（上百列时报错消息不爆）。 */
+    private static String headerPreview(List<String> texts) {
+        if (texts.isEmpty()) {
+            return "(无)";
+        }
+        int limit = Math.min(texts.size(), 10);
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < limit; i++) {
+            if (i > 0) {
+                sb.append("、");
+            }
+            sb.append(texts.get(i));
+        }
+        return sb.append(texts.size() > 10 ? " …]" : "]").toString();
     }
 
     /**
@@ -414,8 +547,8 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
                             + actualType.getTypeName() + "）");
                 }
                 if (!(args[0] instanceof Class)) {
-                    // 内层必须是具体业务类：单元格按 @BeanField 列序写字段，Map/通配符/泛型嵌套没有列→键的映射依据
-                    throw new ExcelException("ExcelRow 的内层类型需为具体业务类（按列序绑定字段），"
+                    // 内层必须是具体业务类：单元格按字段列绑定方式写字段，Map/通配符/泛型嵌套没有列→键的映射依据
+                    throw new ExcelException("ExcelRow 的内层类型需为具体业务类（按列绑定字段），"
                             + "不支持 Map/通配符/泛型嵌套（实际：" + actualType.getTypeName() + "）");
                 }
                 Class<?> inner = (Class<?>) args[0];
@@ -443,7 +576,7 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
      */
     private static void assertInstantiable(Class<?> rowClass) {
         if (Collection.class.isAssignableFrom(rowClass) || Map.class.isAssignableFrom(rowClass)) {
-            throw new ExcelException("行类型需为具体业务类，不支持集合/Map（按列序绑定字段）：" + rowClass.getName());
+            throw new ExcelException("行类型需为具体业务类，不支持集合/Map（按列绑定字段）：" + rowClass.getName());
         }
         if (rowClass.isInterface() || Modifier.isAbstract(rowClass.getModifiers())) {
             throw new ExcelException("行类型无法实例化（需为具体类）：" + rowClass.getName());
@@ -484,6 +617,19 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
         private RowData(int rowNum, List<Object> cells) {
             this.rowNum = rowNum;
             this.cells = cells;
+        }
+    }
+
+    /** 列绑定计划：字段 → 0 基列号；firstDataRow 为数据行起点（0 基视觉行号）。 */
+    private static final class ColumnPlan {
+        private final List<Field> fields;
+        private final Map<Field, Integer> columns;
+        private final int firstDataRow;
+
+        private ColumnPlan(List<Field> fields, Map<Field, Integer> columns, int firstDataRow) {
+            this.fields = fields;
+            this.columns = columns;
+            this.firstDataRow = firstDataRow;
         }
     }
 

@@ -7,7 +7,8 @@ import java.lang.annotation.*;
  * Excel 上传参数绑定注解：标注在 Controller 方法的 List 参数上，由 jevokit-excel 的 ExcelResolver
  * 把上传内容解析为行对象列表注入该参数。支持两种提交格式——multipart 文件上传（SAX 流式读取）
  * 与 JSON 数组请求体；Excel 列与行对象字段按字段声明顺序对应（顺序可用 @BeanField 调整）。
- * <p>各属性提供解析控制：param 指定请求中的文件参数名（缺省自动探测）、ignoreRows 跳过表头行、sheet 选择工作表下标。
+ * <p>各属性提供解析控制：param 指定请求中的文件参数名（缺省自动探测）、ignoreRows 跳过表头行、sheet 选择工作表下标；
+ * 列绑定与顺序由行对象字段的 {@link ExcelField} 声明（name 表头名 &gt; index 列索引 &gt; order 顺序）。
  */
 @Retention(RetentionPolicy.RUNTIME)
 @Target(ElementType.PARAMETER)
@@ -73,4 +74,12 @@ public @interface Excel {
      * </ul>
      */
     EmptyRows emptyRows() default EmptyRows.TRIM_TRAILING;
+
+    /**
+     * 表头行下标（0 基视觉行号，默认首行）：仅当行对象存在 {@code @ExcelField(name)} 字段时生效——
+     * 指定以哪一行作为表头行做名字匹配（多行表头时设为实际列名所在行，如第二行为列名则 headerIndex=1）。
+     * name 模式下数据行起点 = max(headerIndex+1, ignoreRows)；无 name 字段时本参数不参与
+     * （数据起点仍为 ignoreRows，行为与之前一致）。
+     */
+    int headerIndex() default 0;
 }

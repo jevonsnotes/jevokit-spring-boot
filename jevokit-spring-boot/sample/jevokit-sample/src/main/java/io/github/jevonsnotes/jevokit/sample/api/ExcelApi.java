@@ -10,6 +10,7 @@ import io.github.jevonsnotes.jevokit.core.annotation.Excel;
 import io.github.jevonsnotes.jevokit.core.exception.ExcelException;
 import io.github.jevonsnotes.jevokit.core.lang.ApiResponse;
 import io.github.jevonsnotes.jevokit.excel.vo.ExcelRow;
+import io.github.jevonsnotes.jevokit.sample.vo.ExcelHeaderVo;
 import io.github.jevonsnotes.jevokit.sample.vo.ExcelVo;
 
 import jakarta.validation.Valid;
@@ -66,6 +67,24 @@ public class ExcelApi {
             @Excel(ignoreRows = 1, emptyRows = EmptyRows.TRIM_TRAILING) List<ExcelRow<ExcelVo>> rows){
         String first = rows.isEmpty() ? "-" : String.valueOf(rows.get(0).getRowNum());
         return ApiResponse.ok("rows=" + rows.size() + ", firstRow=" + first);
+    }
+
+    @RequestMapping("importExcelByName")
+    /**
+    * 表头名匹配演示：@ExcelField(name) 按表头行文本绑定（与字段声明顺序无关，见 ExcelHeaderVo——
+    * 字段声明顺序与文件列序刻意不同）；headerIndex=1 指定第二行为表头行（多行表头场景：
+    * 第一行是分组标题，第二行才是列名），数据行从其后开始。匹配不到表头/表头重复会直接报错。
+    * @param rows 行对象 + 行号
+    * @return 行数、首条数据行号与 pkey（验证按名绑定）
+    */
+    public ApiResponse importExcelByName(
+            @Excel(headerIndex = 1) List<ExcelRow<ExcelHeaderVo>> rows){
+        if (rows.isEmpty()) {
+            return ApiResponse.ok("rows=0");
+        }
+        ExcelHeaderVo first = rows.get(0).getData();
+        return ApiResponse.ok("rows=" + rows.size() + ", firstRow=" + rows.get(0).getRowNum()
+                + ", pkey=" + first.getPkey());
     }
 
     @ExceptionHandler(ExcelException.class)
