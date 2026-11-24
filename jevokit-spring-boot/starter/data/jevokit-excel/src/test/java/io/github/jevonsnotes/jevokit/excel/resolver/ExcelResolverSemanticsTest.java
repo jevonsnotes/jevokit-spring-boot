@@ -3,7 +3,9 @@ package io.github.jevonsnotes.jevokit.excel.resolver;
 import cn.hutool.core.io.FileUtil;
 import io.github.jevonsnotes.jevokit.core.annotation.Excel;
 import io.github.jevonsnotes.jevokit.core.exception.ExcelException;
+import io.github.jevonsnotes.jevokit.core.annotation.BeanField;
 import io.github.jevonsnotes.jevokit.core.annotation.EmptyRows;
+import io.github.jevonsnotes.jevokit.core.annotation.ExcelField;
 import io.github.jevonsnotes.jevokit.excel.vo.ExcelRow;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.Part;
@@ -86,6 +88,71 @@ class ExcelResolverSemanticsTest {
         private String col2;
     }
 
+    /** JSON 绑定行（带 getter/setter）。 */
+    public static class JsonRow {
+        private String col1;
+        private String col2;
+
+        public String getCol1() { return col1; }
+        public void setCol1(String col1) { this.col1 = col1; }
+        public String getCol2() { return col2; }
+        public void setCol2(String col2) { this.col2 = col2; }
+    }
+
+    /** 表头名匹配行（声明顺序与列序刻意打乱）。 */
+    public static class NameRow {
+        @ExcelField(name = "数量")
+        private Integer count;
+        @ExcelField(name = "名称")
+        private String text;
+        @ExcelField(name = "备注")
+        private String remark;
+    }
+
+    /** 列索引匹配行（0 基）。 */
+    public static class IndexRow {
+        @ExcelField(index = 1)
+        private Integer count;
+        @ExcelField(index = 0)
+        private String text;
+    }
+
+    /** 混用行：name + index + order 填空位。 */
+    public static class MixedRow {
+        @ExcelField(name = "数量")
+        private Integer count;
+        @ExcelField(index = 2)
+        private String remark;
+        @ExcelField(order = 1)
+        private String text;
+    }
+
+    /** 表头匹配失败行。 */
+    public static class MissingHeaderRow {
+        @ExcelField(name = "不存在的列")
+        private String x;
+    }
+
+    /** 重复表头行。 */
+    public static class DuplicateHeaderRow {
+        @ExcelField(name = "金额")
+        private String a;
+    }
+
+    /** name+index 同配行。 */
+    public static class BothRow {
+        @ExcelField(name = "数量", index = 0)
+        private Integer count;
+    }
+
+    /** 旧注解回归行（@BeanField 仍生效）。 */
+    public static class LegacyRow {
+        @BeanField(order = 2)
+        private String col2;
+        @BeanField(order = 1)
+        private String col1;
+    }
+
     /** 单个 Date 字段（Date→Date 重锚主场景）。 */
     public static class DateOnlyRow {
         private Date day;
@@ -128,6 +195,14 @@ class ExcelResolverSemanticsTest {
         public void m22(@Excel List<Map<String, Object>> rows) { }             // 行类型为 Map（非 ExcelRow）
         @SuppressWarnings("rawtypes")
         public void m23(@Excel List<ExcelRow<List>> rows) { }                   // 内层为原始 List
+        public void m35(@Excel List<JsonRow> rows) { }
+        public void m27(@Excel List<NameRow> rows) { }
+        public void m28(@Excel(headerIndex = 1) List<NameRow> rows) { }
+        public void m29(@Excel(ignoreRows = 1) List<IndexRow> rows) { }
+        public void m30(@Excel(ignoreRows = 1) List<MixedRow> rows) { }
+        public void m31(@Excel List<MissingHeaderRow> rows) { }
+        public void m32(@Excel List<DuplicateHeaderRow> rows) { }
+        public void m33(@Excel List<BothRow> rows) { }
     }
 
     /** 仅有带参构造器的行类型。 */
@@ -146,6 +221,7 @@ class ExcelResolverSemanticsTest {
         public void m24(@Excel List<AbstractRow> rows) { }
         public void m25(@Excel List<NoCtorRow> rows) { }
         public void m26(@Excel List rows) { }
+        public void m34(@Excel(ignoreRows = 1) List<LegacyRow> rows) { }
     }
 
     // ───────────────── xlsx 构造器 ─────────────────
@@ -184,6 +260,29 @@ class ExcelResolverSemanticsTest {
         return resolveWithBinder(stubName, null);
     }
 
+    /** 按方法名在两个桩类里找方法。 */
+    private Method findStub(String stubName) {
+        for (Class<?> stubClass : new Class<?>[]{ControllerStub.class, CtorStub.class}) {
+            for (Method m : stubClass.getDeclaredMethods()) {
+                if (m.getName().equals(stubName)) {
+                    return m;
+                }
+            }
+        }
+        throw new IllegalStateException("桩方法不存在：" + stubName);
+    }
+
+    /** 走 resolver（JSON 请求体路径：按键名绑定，@ExcelField 不参与）。 */
+    private List<?> resolveJson(String stubName, String json) throws Exception {
+        Method method = findStub(stubName);
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setMethod("POST");
+        request.setContentType("application/json");
+        request.setContent(json.getBytes(StandardCharsets.UTF_8));
+        return (List<?>) resolver.resolveArgument(new MethodParameter(method, 0), null,
+                new ServletWebRequest(request), null);
+    }
+
     /** 走 resolver：可注入 WebDataBinderFactory（@Valid 校验用）。 */
     private List<?> resolveWithBinder(String stubName,
                                       org.springframework.web.bind.support.WebDataBinderFactory binderFactory) throws Exception {
@@ -194,15 +293,7 @@ class ExcelResolverSemanticsTest {
     private List<?> resolveWithBinder(String stubName,
                                       org.springframework.web.bind.support.WebDataBinderFactory binderFactory,
                                       String fileName) throws Exception {
-        Method method = null;
-        for (Class<?> stubClass : new Class<?>[]{ControllerStub.class, CtorStub.class}) {
-            for (Method m : stubClass.getDeclaredMethods()) {
-                if (m.getName().equals(stubName)) { method = m; break; }
-            }
-        }
-        if (method == null) {
-            throw new IllegalStateException("桩方法不存在：" + stubName);
-        }
+        Method method = findStub(stubName);
         MethodParameter parameter = new MethodParameter(method, 0);
         Excel excel = parameter.getParameterAnnotation(Excel.class);
         MockPart part = new MockPart("file", fileName, FileUtil.readBytes(tempFile));
@@ -596,6 +687,162 @@ class ExcelResolverSemanticsTest {
                 .hasMessageContaining("无法实例化");
         assertThatThrownBy(() -> resolve("m25")).as("无无参构造器")
                 .hasMessageContaining("无参构造器");
+    }
+
+    // ───────────────── 列绑定：@ExcelField name / index / order ─────────────────
+
+    @Test
+    @DisplayName("name 匹配：按表头名绑定，与字段声明顺序无关")
+    void bindByName() throws Exception {
+        writeWorkbook(wb -> {
+            Sheet sheet = wb.getSheetAt(0);
+            Row header = sheet.createRow(0);
+            header.createCell(0).setCellValue("名称");
+            header.createCell(1).setCellValue("数量");
+            header.createCell(2).setCellValue("备注");
+            Row data = sheet.createRow(1);
+            data.createCell(0).setCellValue("foo");
+            data.createCell(1).setCellValue(7);
+            data.createCell(2).setCellValue("note");
+        });
+        List<?> rows = resolve("m27");
+        assertThat(rows).hasSize(1);
+        NameRow row = (NameRow) rows.get(0);
+        assertThat(row.count).as("表头[数量] → 第 2 列").isEqualTo(7);
+        assertThat(row.text).as("表头[名称] → 第 1 列").isEqualTo("foo");
+        assertThat(row.remark).as("表头[备注] → 第 3 列").isEqualTo("note");
+    }
+
+    @Test
+    @DisplayName("多行表头：headerIndex=1 取第二行为表头，数据行从其后开始")
+    void bindByMultiRowHeader() throws Exception {
+        writeWorkbook(wb -> {
+            Sheet sheet = wb.getSheetAt(0);
+            Row group = sheet.createRow(0);
+            group.createCell(0).setCellValue("基本信息");
+            group.createCell(1).setCellValue("基本信息");
+            group.createCell(2).setCellValue("其他");
+            Row header = sheet.createRow(1);
+            header.createCell(0).setCellValue("名称");
+            header.createCell(1).setCellValue("数量");
+            header.createCell(2).setCellValue("备注");
+            Row data = sheet.createRow(2);
+            data.createCell(0).setCellValue("foo");
+            data.createCell(1).setCellValue(7);
+        });
+        List<?> rows = resolve("m28");
+        assertThat(rows).as("数据行从第 3 行起（表头行不进数据）").hasSize(1);
+        NameRow row = (NameRow) rows.get(0);
+        assertThat(row.count).isEqualTo(7);
+        assertThat(row.text).isEqualTo("foo");
+    }
+
+    @Test
+    @DisplayName("index 匹配：0 基列索引直绑")
+    void bindByIndex() throws Exception {
+        writeWorkbook(wb -> {
+            Sheet sheet = wb.getSheetAt(0);
+            sheet.createRow(0).createCell(0).setCellValue("表头");
+            Row data = sheet.createRow(1);
+            data.createCell(0).setCellValue("foo");
+            data.createCell(1).setCellValue(7);
+        });
+        List<?> rows = resolve("m29");
+        IndexRow row = (IndexRow) rows.get(0);
+        assertThat(row.text).as("index=0 → 第 1 列").isEqualTo("foo");
+        assertThat(row.count).as("index=1 → 第 2 列").isEqualTo(7);
+    }
+
+    @Test
+    @DisplayName("混用：name/index 字段先占列，order 字段填剩余空位（0 起、跳过已占用）")
+    void bindMixedWithGapFilling() throws Exception {
+        writeWorkbook(wb -> {
+            Sheet sheet = wb.getSheetAt(0);
+            Row header = sheet.createRow(0);
+            header.createCell(0).setCellValue("名称");
+            header.createCell(1).setCellValue("数量");
+            header.createCell(2).setCellValue("备注");
+            Row data = sheet.createRow(1);
+            data.createCell(0).setCellValue("foo");
+            data.createCell(1).setCellValue(7);
+            data.createCell(2).setCellValue("note");
+        });
+        MixedRow row = (MixedRow) resolve("m30").get(0);
+        assertThat(row.count).as("name=数量 → 第 2 列").isEqualTo(7);
+        assertThat(row.remark).as("index=2 → 第 3 列").isEqualTo("note");
+        assertThat(row.text).as("order 填首个空位（第 1 列）").isEqualTo("foo");
+    }
+
+    @Test
+    @DisplayName("表头匹配失败：fail-fast 报错并列出可用表头")
+    void missingHeaderFailsFast() throws Exception {
+        writeWorkbook(wb -> {
+            Sheet sheet = wb.getSheetAt(0);
+            Row header = sheet.createRow(0);
+            header.createCell(0).setCellValue("名称");
+            header.createCell(1).setCellValue("数量");
+            sheet.createRow(1).createCell(0).setCellValue("x");
+        });
+        assertThatThrownBy(() -> resolve("m31"))
+                .isInstanceOf(ExcelException.class)
+                .hasMessageContaining("不存在的列")
+                .hasMessageContaining("可用表头");
+    }
+
+    @Test
+    @DisplayName("重复表头：fail-fast 报错并指出两列")
+    void duplicateHeaderFailsFast() throws Exception {
+        writeWorkbook(wb -> {
+            Sheet sheet = wb.getSheetAt(0);
+            Row header = sheet.createRow(0);
+            header.createCell(0).setCellValue("金额");
+            header.createCell(1).setCellValue("金额");
+            sheet.createRow(1).createCell(0).setCellValue("x");
+        });
+        assertThatThrownBy(() -> resolve("m32"))
+                .isInstanceOf(ExcelException.class)
+                .hasMessageContaining("表头[金额] 重复");
+    }
+
+    @Test
+    @DisplayName("name+index 同配：name 优先")
+    void nameWinsOverIndex() throws Exception {
+        writeWorkbook(wb -> {
+            Sheet sheet = wb.getSheetAt(0);
+            Row header = sheet.createRow(0);
+            header.createCell(0).setCellValue("名称");
+            header.createCell(1).setCellValue("数量");
+            Row data = sheet.createRow(1);
+            data.createCell(0).setCellValue(999);
+            data.createCell(1).setCellValue(7);
+        });
+        BothRow row = (BothRow) resolve("m33").get(0);
+        assertThat(row.count).as("name=数量 指向第 2 列（index=0 被忽略）").isEqualTo(7);
+    }
+
+    @Test
+    @DisplayName("旧注解回归：@BeanField(order) 仍生效（与 @ExcelField 并存兼容）")
+    void legacyBeanFieldStillWorks() throws Exception {
+        writeWorkbook(wb -> {
+            Sheet sheet = wb.getSheetAt(0);
+            sheet.createRow(0).createCell(0).setCellValue("表头");
+            Row data = sheet.createRow(1);
+            data.createCell(0).setCellValue("v1");
+            data.createCell(1).setCellValue("v2");
+        });
+        LegacyRow row = (LegacyRow) resolve("m34").get(0);
+        assertThat(row.col1).as("order=1 → 第 1 列").isEqualTo("v1");
+        assertThat(row.col2).as("order=2 → 第 2 列").isEqualTo("v2");
+    }
+
+    @Test
+    @DisplayName("JSON 入参不受 @ExcelField 影响：仍按 JSON 键与字段名绑定")
+    void jsonBindingUnaffected() throws Exception {
+        List<?> rows = resolveJson("m35", "[{\"col1\":\"a\",\"col2\":\"b\"}]");
+        assertThat(rows).hasSize(1);
+        JsonRow row = (JsonRow) rows.get(0);
+        assertThat(row.getCol1()).isEqualTo("a");
+        assertThat(row.getCol2()).isEqualTo("b");
     }
 
     // ───────────────── 声明式上传防护：@Excel(maxSize/accept) ─────────────────

@@ -651,7 +651,7 @@ spring:
 在controller层方法参数上使用@Excel注解可实现excel数据自动封装。
 
 - 支持json数据、excel文件上传（multipart，xlsx / xls，流式低内存解析）自动解析。
-- 支持@BeanField声明字段顺序
+- 列绑定：`@ExcelField`（优先级 `name` 表头名 > `index` 列索引（0 基） > `order` 顺序；全无 name/index 时字段序=列序 1:1，与旧语义一致）。`@BeanField` 已废弃由 `@ExcelField` 取代（保留一版兼容，同字段并存时 `@ExcelField` 优先）
 - 日期列支持 `timezone`（按目标时区解释 Excel 墙钟，如文件按 UTC 录入、服务在东八区）与 `datePattern`（转 String 时的格式，缺省 `yyyy-MM-dd HH:mm:ss`）
 - 参数同时标注 `@Valid` 时**逐行**执行 Bean Validation（集合不会被整体级联，框架逐行校验），错误消息带行号，聚合抛 `ExcelException`
 - 需要真实行号时用 `List<ExcelRow<T>>` 接收，框架自动填充 Excel 视觉行号（1 基，含被 `ignoreRows` 跳过的表头）
@@ -684,6 +684,28 @@ public class ExcelApi {
 
 }
 ```
+
+**列绑定方式（@ExcelField）**：上百列时用表头名匹配，不再维护 order：
+
+```java
+public class FeeVo {
+    @ExcelField(name = "费用名称")   // 按表头名匹配（推荐，列位置无关）
+    private String feeName;
+    @ExcelField(index = 3)          // 按列索引匹配（0 基，首列为 0）
+    private String remark;
+    @ExcelField(order = 1)          // 顺序：绑定未被 name/index 占用的最前列
+    private String code;
+}
+
+@Excel(headerIndex = 1)             // 多行表头：第二行为列名行，数据行从其后开始
+public ApiResponse importApi(List<FeeVo> rows) { ... }
+```
+
+规则：name 模式的表头行由 `@Excel(headerIndex)` 指定（默认首行），表头文本 trim 后精确匹配；
+**匹配不到、表头重复、显式列被重复绑定均直接报错**（fail-fast，报错列出可用表头，超 10 个截断）；
+name 模式下数据行起点 = `max(headerIndex+1, ignoreRows)`；无 name 字段时 `headerIndex` 不参与
+（数据起点仍为 `ignoreRows`）。仅 multipart 生效——JSON 请求体按 JSON 键与字段名绑定
+（走 hutool Bean 绑定约定，需要 setter）。
 
 **行号与空行策略（可选）**：默认行为与之前一致（`List<T>` 接收、`TRIM_TRAILING`）。
 
