@@ -650,12 +650,12 @@ spring:
 ### excel
 在controller层方法参数上使用@Excel注解可实现excel数据自动封装。
 
-- 支持json数据、excel文件上传（multipart，xlsx，POI SAX 流式低内存解析）自动解析。
+- 支持json数据、excel文件上传（multipart，xlsx / xls，流式低内存解析）自动解析。
 - 支持@BeanField声明字段顺序
 - 日期列支持 `timezone`（按目标时区解释 Excel 墙钟，如文件按 UTC 录入、服务在东八区）与 `datePattern`（转 String 时的格式，缺省 `yyyy-MM-dd HH:mm:ss`）
 - 参数同时标注 `@Valid` 时随绑定执行 Bean Validation，校验错误聚合抛 `ExcelException`
 - 解析失败抛 `ExcelException` 并携带行/列/字段/原始值定位（`getRowIndex()`/`getColumnIndex()`/`getFieldName()`/`getCellValue()`）
-- 上传前置防护（可选，解析前快速拒绝）：`ExcelUploadGuard.guard(part, maxSizeBytes, "xlsx", "xls")`，按扩展名 / MIME / 大小三层校验
+- 上传前置防护（可选）：`ExcelUploadGuard.guard(part, maxSizeBytes, "xlsx")` 按扩展名 / MIME / 大小三层校验（用法见下方示例）
 
 ```
             <dependency>
@@ -682,6 +682,38 @@ public class ExcelApi {
 
 }
 ```
+
+**上传前置防护（可选）**：`ExcelUploadGuard` 是静态工具，按扩展名 / MIME / 大小三层校验，
+不通过抛 `ExcelException`。注意 `@Excel` 的解析发生在参数解析器里、**早于 Controller 方法体**，
+所以 guard 必须挂在解析之前的环节（`HandlerInterceptor.preHandle` 或 Filter），在方法体里调用已经晚了：
+
+```java
+public class ExcelUploadGuardInterceptor implements HandlerInterceptor {
+    @Override
+    public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
+        String contentType = request.getContentType();
+        if (contentType != null && contentType.startsWith(MediaType.MULTIPART_FORM_DATA_VALUE)) {
+            for (Part part : request.getParts()) {
+                if (part.getSubmittedFileName() != null) {           // 只看文件 part
+                    ExcelUploadGuard.guard(part, 5L * 1024 * 1024, "xlsx");   // ≤5MB、仅 xlsx
+                }
+            }
+        }
+        return true;   // 不通过时 guard 直接抛 ExcelException，由 @ExceptionHandler 转统一错误响应
+    }
+}
+
+@Configuration
+public class WebConfig implements WebMvcConfigurer {
+    @Override
+    public void addInterceptors(InterceptorRegistry registry) {
+        registry.addInterceptor(new ExcelUploadGuardInterceptor()).addPathPatterns("/excel/**");
+    }
+}
+```
+
+完整可运行示例见 `jevokit-sample`：`ExcelUploadGuardInterceptor` / `ExcelUploadGuardConfiguration`，
+对应端点 `/excel/importExcelGuarded`（Postman 传改名的 .txt、>5MB 文件或错误 Content-Type 均返回 status=-1）。
 
 ## integration（集成）
 
