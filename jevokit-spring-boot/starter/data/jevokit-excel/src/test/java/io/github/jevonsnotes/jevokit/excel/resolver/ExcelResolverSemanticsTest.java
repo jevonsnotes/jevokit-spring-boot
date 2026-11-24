@@ -117,6 +117,12 @@ class ExcelResolverSemanticsTest {
         public void m14(@Excel(emptyRows = EmptyRows.KEEP_ALL) List<SimpleRow> rows) { }
         public void m15(@Excel(ignoreRows = 1) List<ExcelRow<SimpleRow>> rows) { }
         public void m16(@Excel(ignoreRows = 1) @jakarta.validation.Valid List<ExcelRow<SimpleRow>> rows) { }
+        @SuppressWarnings("rawtypes")
+        public void m17(@Excel List rows) { }                    // 原始类型：没写泛型
+        public void m18(@Excel List<?> rows) { }                 // 通配符
+        @SuppressWarnings("rawtypes")
+        public void m19(@Excel List<ExcelRow> rows) { }          // ExcelRow 未带业务对象泛型
+        public void m20(@Excel List<Runnable> rows) { }          // 行类型不可实例化（接口）
     }
 
     // ───────────────── xlsx 构造器 ─────────────────
@@ -517,6 +523,32 @@ class ExcelResolverSemanticsTest {
                 .isInstanceOf(ExcelException.class)
                 .as("错误消息带行号（首条数据为第 2 行）")
                 .hasMessageContaining("行 2：");
+    }
+
+    // ───────────────── 泛型声明不规范 ─────────────────
+
+    @Test
+    @DisplayName("泛型缺失/不规范：原始 List、通配符、ExcelRow 未带泛型、不可实例化的行类型 → 明确报错，不静默")
+    void malformedGenericsRejected() throws Exception {
+        writeWorkbook(wb -> {
+            Sheet sheet = wb.getSheetAt(0);
+            Row row = sheet.createRow(0);
+            row.createCell(0).setCellValue("v1");
+            row.createCell(1).setCellValue("v2");
+        });
+        for (String stub : new String[]{"m17", "m18", "m19", "m20"}) {
+            assertThatThrownBy(() -> resolve(stub))
+                    .as(stub + " 应明确报错")
+                    .isInstanceOf(ExcelException.class);
+        }
+        assertThatThrownBy(() -> resolve("m17")).as("原始 List")
+                .hasMessageContaining("业务数据类型声明不规范");
+        assertThatThrownBy(() -> resolve("m18")).as("通配符")
+                .hasMessageContaining("业务数据类型声明不规范");
+        assertThatThrownBy(() -> resolve("m19")).as("ExcelRow 未带泛型")
+                .hasMessageContaining("ExcelRow");
+        assertThatThrownBy(() -> resolve("m20")).as("接口类型不可实例化")
+                .hasMessageContaining("无法实例化");
     }
 
     // ───────────────── 声明式上传防护：@Excel(maxSize/accept) ─────────────────

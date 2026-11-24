@@ -681,6 +681,8 @@ public ApiResponse importStrict(List<ExcelVo> rows) { ... }
 ```
 
 > "空行"指文件里存在但没有数据值的行（仅格式的空白行也算；文件里根本不存在的行不合成）。
+>
+> `@Excel` 的泛型必须写全：原始 `List`、`List<?>`、`List<ExcelRow>`（内层未带业务泛型）、行类型为接口/抽象类，都会在请求时抛 `ExcelException` 并指出具体声明问题，不会静默出错。
 
 **上传前置防护（可选，默认关闭）**：`@Excel` 支持声明式防护——配置 `maxSize`（Spring DataSize 语法，
 如 `"5MB"` / `"512KB"` / 纯数字按字节）或 `accept`（允许的扩展名，小写不带点，忽略大小写）即启用三层校验
