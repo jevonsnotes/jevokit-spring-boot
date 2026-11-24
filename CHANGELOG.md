@@ -6,7 +6,7 @@
 
 ### 新增
 
-- **jevokit-excel 上传前置防护 `ExcelUploadGuard`**：`guard(part, maxSizeBytes, exts...)` 按扩展名（忽略大小写）/ MIME（默认 xlsx、xls、octet-stream 回退，可自定义）/ 大小三层快速拒绝非法上传，不合格抛 `ExcelException`。注意 `@Excel` 的解析发生在参数解析器里、早于 Controller 方法体——guard 必须挂在解析之前的环节（`HandlerInterceptor.preHandle` / Filter），sample 的 `/excel/importExcelGuarded` 端点 + `ExcelUploadGuardInterceptor` 为完整用例。MIME 为客户端可控头，仅作低成本防线（zip 炸弹由 POI `ZipSecureFile` 默认阈值兜底）
+- **`@Excel` 声明式上传防护（大小上限 / 扩展名白名单，默认关闭）**：新增 `maxSize`（Spring DataSize 语法，如 `"5MB"` / `"512KB"` / 纯数字按字节）与 `accept`（允许的扩展名，忽略大小写）两个注解参数，任一非空即在**解析前**按 `ExcelUploadGuard` 做三层校验（扩展名 / MIME / 大小），不合规抛 `ExcelException`（`maxSize` 配置非法直接报错、不静默忽略）；均不配置 = 行为与之前一致。`ExcelUploadGuard` 保留为可独立调用的工具（非 `@Excel` 流程、自定义 MIME 白名单）；`@Excel` 流程的解析早于 Controller 方法体，方法体内调用已晚，故推荐声明式。sample 的 `/excel/importExcelGuarded` 已改为声明式（`@Excel(maxSize = "5MB", accept = "xlsx")`），E2E 覆盖放行/三类拒绝/默认关闭
 - **`@Excel` 新增 `timezone` 与 `datePattern`**：`timezone` 按目标时区解释 Excel 中的墙钟时间（取 JVM 本地墙钟字段、按目标区重建，`UTC` + 东八区 JVM 下 `2026-01-01 00:00` → `2026-01-01T00:00Z`，与 exceljs 口径一致；非法时区名启动即抛）；`datePattern` 控制日期列转 String 的格式（缺省 `yyyy-MM-dd HH:mm:ss`）
 - **`ExcelException` 行级定位**：新增 `rowIndex`/`columnIndex`/`fieldName`/`cellValue`（1 基，与 Excel 视觉行列号一致）及对应构造器，解析失败消息改为"行 N 列 M 字段[x] 值[y] 转 Z 失败：原因"，详细原因仍落日志；原有构造器定位字段初始化为 -1/null
 

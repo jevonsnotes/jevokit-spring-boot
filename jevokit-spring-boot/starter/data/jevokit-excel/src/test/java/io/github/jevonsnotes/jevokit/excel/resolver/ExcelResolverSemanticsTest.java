@@ -101,6 +101,9 @@ class ExcelResolverSemanticsTest {
         public void m5(@Excel @jakarta.validation.Valid List<SimpleRow> rows) { }
         public void m6(@Excel List<PrimitiveRow> rows) { }
         public void m7(@Excel(ignoreRows = 1) List<Row1> rows) { }
+        public void m8(@Excel(maxSize = "1KB") List<SimpleRow> rows) { }
+        public void m9(@Excel(accept = "xlsx") List<SimpleRow> rows) { }
+        public void m10(@Excel(maxSize = "oops") List<SimpleRow> rows) { }
     }
 
     // ───────────────── xlsx 构造器 ─────────────────
@@ -142,6 +145,13 @@ class ExcelResolverSemanticsTest {
     /** 走 resolver：可注入 WebDataBinderFactory（@Valid 校验用）。 */
     private List<?> resolveWithBinder(String stubName,
                                       org.springframework.web.bind.support.WebDataBinderFactory binderFactory) throws Exception {
+        return resolveWithBinder(stubName, binderFactory, tempFile.getName());
+    }
+
+    /** 走 resolver：可指定上传文件名（声明式防护的扩展名校验用）。 */
+    private List<?> resolveWithBinder(String stubName,
+                                      org.springframework.web.bind.support.WebDataBinderFactory binderFactory,
+                                      String fileName) throws Exception {
         Method method = null;
         for (Method m : ControllerStub.class.getDeclaredMethods()) {
             if (m.getName().equals(stubName)) { method = m; break; }
@@ -151,7 +161,7 @@ class ExcelResolverSemanticsTest {
         }
         MethodParameter parameter = new MethodParameter(method, 0);
         Excel excel = parameter.getParameterAnnotation(Excel.class);
-        MockPart part = new MockPart("file", tempFile.getName(), FileUtil.readBytes(tempFile));
+        MockPart part = new MockPart("file", fileName, FileUtil.readBytes(tempFile));
         part.getHeaders().setContentType(new org.springframework.http.MediaType("application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
         MockHttpServletRequest request = new MockHttpServletRequest();
         request.addPart(part);
@@ -378,6 +388,46 @@ class ExcelResolverSemanticsTest {
         assertThat(row.text).as("xls 文本列 trim").isEqualTo("xls row");
         assertThat(row.count).as("xls 数值列 → Integer").isEqualTo(7);
         assertThat(row.amount).as("xls 小数列 → BigDecimal 最短字面量").isEqualByComparingTo("12.5");
+    }
+
+    // ───────────────── 声明式上传防护：@Excel(maxSize/accept) ─────────────────
+
+    @Test
+    @DisplayName("声明式防护：@Excel(maxSize) 超限在解析前拒绝（内容为垃圾字节，证明未进入解析）")
+    void declarativeGuardMaxSize() throws Exception {
+        writeBytes(new byte[2048]);            // 2KB 非 Excel 内容
+        assertThatThrownBy(() -> resolveWithBinder("m8", null, "x.xlsx"))
+                .isInstanceOf(ExcelException.class)
+                .as("先于解析拦截（否则会报 excel 流式解析失败）")
+                .hasMessageContaining("大小上限");
+    }
+
+    @Test
+    @DisplayName("声明式防护：@Excel(accept) 扩展名白名单忽略大小写；未配置的端点默认不校验")
+    void declarativeGuardAcceptAndDefaultOff() throws Exception {
+        writeWorkbook(wb -> {
+            Sheet sheet = wb.getSheetAt(0);
+            Row row = sheet.createRow(0);
+            row.createCell(0).setCellValue("v1");
+        });
+        // accept = xlsx，文件名 report.TXT（内容本身是合法 xlsx）：扩展名校验先拒，证明 guard 在解析前
+        assertThatThrownBy(() -> resolveWithBinder("m9", null, "report.TXT"))
+                .isInstanceOf(ExcelException.class)
+                .hasMessageContaining("扩展名");
+        // 未配置防护的桩（m4）：同样的 .TXT 文件名照常解析——默认关闭，行为不变
+        assertThat(resolveWithBinder("m4", null, "report.TXT")).hasSize(1);
+    }
+
+    @Test
+    @DisplayName("声明式防护：maxSize 配置非法 → 明确报错（不静默忽略）")
+    void declarativeGuardBadMaxSize() throws Exception {
+        writeWorkbook(wb -> {
+            Sheet sheet = wb.getSheetAt(0);
+            sheet.createRow(0).createCell(0).setCellValue("v1");
+        });
+        assertThatThrownBy(() -> resolveWithBinder("m10", null, "x.xlsx"))
+                .isInstanceOf(ExcelException.class)
+                .hasMessageContaining("maxSize 配置非法");
     }
 
     @Test

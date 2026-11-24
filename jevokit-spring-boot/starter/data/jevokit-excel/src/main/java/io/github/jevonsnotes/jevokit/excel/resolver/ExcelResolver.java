@@ -20,6 +20,7 @@ import org.springframework.web.method.support.ModelAndViewContainer;
 import io.github.jevonsnotes.jevokit.core.annotation.Excel;
 import io.github.jevonsnotes.jevokit.core.exception.ExcelException;
 import io.github.jevonsnotes.jevokit.core.util.FieldUtil;
+import io.github.jevonsnotes.jevokit.excel.util.ExcelUploadGuard;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.Part;
@@ -96,6 +97,8 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
                 }
 
                 if (part != null) {
+                    // 声明式上传防护（可选）：@Excel(maxSize/accept) 配置了才校验，且先于解析执行
+                    applyDeclarativeGuard(part, excel);
                     // POI 官方 SAX 流式读取（hutool readBySax 以 rId(n+1) 定位 sheet，对 POI 等程序
                     // 生成的 xlsx 会误读 sharedStrings——静默 0 行，故不用；见 SheetRowReader 类注释）
                     SheetRowReader.read(part.getInputStream(), excel.sheet(), (rowIndex, rowCells) -> {
@@ -141,6 +144,24 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
             throw e;   // 行级定位异常原样上抛（保留定位信息，不再二次包装）
         } catch (Exception e) {
             throw new ExcelException(e);
+        }
+    }
+
+    /**
+     * 声明式上传防护：{@code @Excel(maxSize/accept)} 配置了才生效（默认关闭，行为不变），
+     * 校验走 {@link ExcelUploadGuard}（扩展名 / MIME / 大小三层），先于文件解析执行。
+     */
+    private void applyDeclarativeGuard(Part part, Excel excel) {
+        long maxSizeBytes = 0L;
+        if (StrUtil.isNotBlank(excel.maxSize())) {
+            try {
+                maxSizeBytes = org.springframework.util.unit.DataSize.parse(excel.maxSize().trim()).toBytes();
+            } catch (RuntimeException e) {
+                throw new ExcelException("maxSize 配置非法（示例：5MB / 512KB / 1048576）：" + excel.maxSize(), e);
+            }
+        }
+        if (maxSizeBytes > 0 || excel.accept().length > 0) {
+            ExcelUploadGuard.guard(part, maxSizeBytes, excel.accept());
         }
     }
 

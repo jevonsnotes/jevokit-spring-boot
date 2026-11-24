@@ -8,8 +8,14 @@ import java.util.Arrays;
 import java.util.Locale;
 
 /**
- * Excel 上传防护（声明式三层：扩展名 / MIME / 大小），供业务在解析前快速拒绝非法上传，
- * 与 {@code @Excel} 绑定解耦（显式调用，不改变现有端点行为）。
+ * Excel 上传防护（三层：扩展名 / MIME / 大小）。两条使用路径：
+ * <ol>
+ *   <li><b>声明式（推荐）</b>：{@code @Excel(maxSize = "5MB", accept = {"xlsx"})}——由
+ *       ExcelResolver 在解析前自动调用本类，业务代码零改动；默认不配置即不校验（行为不变）。</li>
+ *   <li><b>显式调用</b>：非 {@code @Excel} 流程（自写解析）或需要自定义 MIME 白名单时直接调用。
+ *       注意 {@code @Excel} 的解析发生在参数解析器里、早于 Controller 方法体——该流程请在注解里
+ *       配置（声明式），或在更靠前的 HandlerInterceptor/Filter 中调用。</li>
+ * </ol>
  *
  * <p>用法：
  * <pre>{@code

@@ -40,15 +40,15 @@ public class ExcelApi {
 
     @RequestMapping("importExcelGuarded")
     /**
-    * ExcelUploadGuard 演示：与 importExcel 相同的 @Excel 绑定，区别是该路径挂了
-    * ExcelUploadGuardInterceptor——扩展名 / MIME / 大小不合规的文件在解析前即被拒绝
-    * （演示规则：单文件 ≤ 5MB、仅 xlsx）。试法：Postman 传一个改名为 .txt 的表格、
-    * 或 >5MB 的 xlsx、或 Content-Type 为 text/html 的 part，均返回 status=-1。
+    * 声明式上传防护演示：@Excel(maxSize/accept) 由 ExcelResolver 在解析前按
+    * ExcelUploadGuard 做扩展名 / MIME / 大小三层校验（演示规则：单文件 ≤ 5MB、仅 xlsx），
+    * 业务代码零改动。试法：Postman 传一个改名为 .txt 的表格、或 >5MB 的 xlsx、
+    * 或 Content-Type 为 text/html 的 part，均返回 status=-1。
     * @param file1 上传文件（part 名 file1）
     * @return 统一响应（携带解析行数）
     */
     public ApiResponse importExcelGuarded(
-            @Excel(ignoreRows = 1) @Valid List<ExcelVo> file1){
+            @Excel(ignoreRows = 1, maxSize = "5MB", accept = "xlsx") @Valid List<ExcelVo> file1){
         return ApiResponse.ok("rows=" + file1.size());
     }
 

@@ -46,4 +46,20 @@ public @interface Excel {
      * 零点时分秒的纯日期串），且格式化时区遵循 {@link #timezone}。
      */
     String datePattern() default "";
+
+    /**
+     * 上传文件大小上限（声明式上传防护，可选）：缺省空 = 不校验（兼容现状）。
+     * 支持 Spring DataSize 语法（"5MB" / "512KB" / 纯数字按字节），超限在**解析前**抛
+     * ExcelException。与容器 spring.servlet.multipart.max-file-size 配平：容器上限兜底，
+     * 本参数按业务收紧。
+     */
+    String maxSize() default "";
+
+    /**
+     * 允许的文件扩展名（声明式上传防护，可选）：缺省空数组 = 不校验（兼容现状）。
+     * 小写、不带点（如 {"xlsx","xls"}，忽略大小写）；配置后同时按 ExcelUploadGuard 的默认
+     * MIME 白名单校验。maxSize 与 accept 任一非空即启用三层校验（扩展名 / MIME / 大小），
+     * 均先于解析执行。
+     */
+    String[] accept() default {};
 }
