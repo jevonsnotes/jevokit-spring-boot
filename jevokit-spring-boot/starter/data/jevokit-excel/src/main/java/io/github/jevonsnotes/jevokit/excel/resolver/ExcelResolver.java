@@ -408,9 +408,14 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
             Type raw = parameterized.getRawType();
             if (raw instanceof Class && ExcelRow.class.isAssignableFrom((Class<?>) raw)) {
                 Type[] args = parameterized.getActualTypeArguments();
-                if (args.length != 1 || !(args[0] instanceof Class)) {
-                    throw new ExcelException("ExcelRow 泛型声明不规范：应为 List<ExcelRow<业务对象>>（实际："
+                if (args.length != 1) {
+                    throw new ExcelException("ExcelRow 需且仅需一个业务对象泛型：List<ExcelRow<业务对象>>（实际："
                             + actualType.getTypeName() + "）");
+                }
+                if (!(args[0] instanceof Class)) {
+                    // 内层必须是具体业务类：单元格按 @BeanField 列序写字段，Map/通配符/泛型嵌套没有列→键的映射依据
+                    throw new ExcelException("ExcelRow 的内层类型需为具体业务类（按列序绑定字段），"
+                            + "不支持 Map/通配符/泛型嵌套（实际：" + actualType.getTypeName() + "）");
                 }
                 return new BindingTarget((Class<?>) args[0], true);
             }

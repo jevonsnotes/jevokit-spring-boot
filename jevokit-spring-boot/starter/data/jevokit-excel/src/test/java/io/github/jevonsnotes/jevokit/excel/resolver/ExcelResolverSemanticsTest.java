@@ -33,6 +33,7 @@ import java.time.Month;
 import java.time.ZonedDateTime;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -123,6 +124,8 @@ class ExcelResolverSemanticsTest {
         @SuppressWarnings("rawtypes")
         public void m19(@Excel List<ExcelRow> rows) { }          // ExcelRow 未带业务对象泛型
         public void m20(@Excel List<Runnable> rows) { }          // 行类型不可实例化（接口）
+        public void m21(@Excel List<ExcelRow<Map<String, Object>>> rows) { }   // 内层为 Map
+        public void m22(@Excel List<Map<String, Object>> rows) { }             // 行类型为 Map（非 ExcelRow）
     }
 
     // ───────────────── xlsx 构造器 ─────────────────
@@ -549,6 +552,11 @@ class ExcelResolverSemanticsTest {
                 .hasMessageContaining("ExcelRow");
         assertThatThrownBy(() -> resolve("m20")).as("接口类型不可实例化")
                 .hasMessageContaining("无法实例化");
+        assertThatThrownBy(() -> resolve("m21")).as("ExcelRow 内层为 Map")
+                .isInstanceOf(ExcelException.class)
+                .hasMessageContaining("内层类型需为具体业务类");
+        assertThatThrownBy(() -> resolve("m22")).as("行类型为 Map")
+                .hasMessageContaining("业务数据类型声明不规范");
     }
 
     // ───────────────── 声明式上传防护：@Excel(maxSize/accept) ─────────────────
