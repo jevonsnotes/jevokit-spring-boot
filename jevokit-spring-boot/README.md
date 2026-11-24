@@ -655,7 +655,7 @@ spring:
 - 日期列支持 `timezone`（按目标时区解释 Excel 墙钟，如文件按 UTC 录入、服务在东八区）与 `datePattern`（转 String 时的格式，缺省 `yyyy-MM-dd HH:mm:ss`）
 - 参数同时标注 `@Valid` 时随绑定执行 Bean Validation，校验错误聚合抛 `ExcelException`
 - 解析失败抛 `ExcelException` 并携带行/列/字段/原始值定位（`getRowIndex()`/`getColumnIndex()`/`getFieldName()`/`getCellValue()`）
-- 上传前置防护（可选）：`ExcelUploadGuard.guard(part, maxSizeBytes, "xlsx")` 按扩展名 / MIME / 大小三层校验（用法见下方示例）
+- 上传前置防护（可选，默认关闭）：`@Excel(maxSize = "5MB", accept = {"xlsx"})` 声明式三层校验（扩展名 / MIME / 大小），解析前执行（用法见下方示例）
 
 ```
             <dependency>
@@ -683,37 +683,26 @@ public class ExcelApi {
 }
 ```
 
-**上传前置防护（可选）**：`ExcelUploadGuard` 是静态工具，按扩展名 / MIME / 大小三层校验，
-不通过抛 `ExcelException`。注意 `@Excel` 的解析发生在参数解析器里、**早于 Controller 方法体**，
-所以 guard 必须挂在解析之前的环节（`HandlerInterceptor.preHandle` 或 Filter），在方法体里调用已经晚了：
+**上传前置防护（可选，默认关闭）**：`@Excel` 支持声明式防护——配置 `maxSize`（Spring DataSize 语法，
+如 `"5MB"` / `"512KB"` / 纯数字按字节）或 `accept`（允许的扩展名，小写不带点，忽略大小写）即启用三层校验
+（扩展名 / MIME / 大小），由 ExcelResolver 在**解析前**执行，不合规抛 `ExcelException`；不配置则行为与之前完全一致：
 
 ```java
-public class ExcelUploadGuardInterceptor implements HandlerInterceptor {
-    @Override
-    public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
-        String contentType = request.getContentType();
-        if (contentType != null && contentType.startsWith(MediaType.MULTIPART_FORM_DATA_VALUE)) {
-            for (Part part : request.getParts()) {
-                if (part.getSubmittedFileName() != null) {           // 只看文件 part
-                    ExcelUploadGuard.guard(part, 5L * 1024 * 1024, "xlsx");   // ≤5MB、仅 xlsx
-                }
-            }
-        }
-        return true;   // 不通过时 guard 直接抛 ExcelException，由 @ExceptionHandler 转统一错误响应
-    }
-}
-
-@Configuration
-public class WebConfig implements WebMvcConfigurer {
-    @Override
-    public void addInterceptors(InterceptorRegistry registry) {
-        registry.addInterceptor(new ExcelUploadGuardInterceptor()).addPathPatterns("/excel/**");
-    }
+@RequestMapping("importExcelGuarded")
+public ApiResponse importExcelGuarded(
+        @Excel(ignoreRows = 1, maxSize = "5MB", accept = "xlsx") @Valid List<ExcelVo> file1) {
+    return ApiResponse.ok("rows=" + file1.size());
 }
 ```
 
-完整可运行示例见 `jevokit-sample`：`ExcelUploadGuardInterceptor` / `ExcelUploadGuardConfiguration`，
-对应端点 `/excel/importExcelGuarded`（Postman 传改名的 .txt、>5MB 文件或错误 Content-Type 均返回 status=-1）。
+非 `@Excel` 流程（自写解析，或需要自定义 MIME 白名单）可直接调用工具类：
+
+```java
+ExcelUploadGuard.guard(part, 5L * 1024 * 1024, myMimes, "xlsx");   // 扩展名 / MIME / 大小
+```
+
+注意 `@Excel` 的解析发生在参数解析器里、早于 Controller 方法体——该流程请用上面的声明式配置，
+不要在方法体里调 guard（那时文件已解析完）。完整示例见 `jevokit-sample` 的 `/excel/importExcelGuarded`。
 
 ## integration（集成）
 

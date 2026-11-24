@@ -77,6 +77,17 @@ class ExcelE2ETest {
     }
 
     @Test
+    @DisplayName("未配置防护的端点（importExcel）：扩展名/MIME 不限，默认行为不变")
+    void unguardedImportKeepsDefaultBehavior() throws Exception {
+        mockMvc.perform(MockMvcRequestBuilders
+                        .multipart("/excel/importExcel")
+                        .part(part("file1", "importExcel.txt", templateBytes(), "text/plain"))
+                        .contentType(MediaType.MULTIPART_FORM_DATA_VALUE))
+                .andExpect(MockMvcResultMatchers.status().isOk())
+                .andExpect(MockMvcResultMatchers.jsonPath("$.status").value(0));
+    }
+
+    @Test
     @DisplayName("上传防护：合法 xlsx（≤5MB）放行，@Excel 正常解析")
     void guardedImportAcceptsXlsx() throws Exception {
         mockMvc.perform(MockMvcRequestBuilders
