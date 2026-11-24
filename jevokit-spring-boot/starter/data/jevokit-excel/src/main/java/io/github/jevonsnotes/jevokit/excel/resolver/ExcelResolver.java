@@ -189,7 +189,13 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
     /** 单行绑定：按 @BeanField 列序写字段，失败抛带行/列/字段/值定位的异常。 */
     private Object bindRow(BindingTarget target, RowData row, Excel excel) {
         Class<?> clazz = target.rowClass;
-        Object o = BeanUtils.instantiateClass(clazz);
+        Object o;
+        try {
+            o = BeanUtils.instantiateClass(clazz);
+        } catch (RuntimeException e) {
+            // 接口/抽象类/无无参构造器：给出可定位的声明错误，而不是把 BeanInstantiationException 原样透出
+            throw new ExcelException("行对象无法实例化（需为具体类且有无参构造器）：" + clazz.getName(), e);
+        }
         List<Field> orderDeclaredField = FieldUtil.getOrderDeclaredField((Class<? extends Object>) clazz);
         int counter = 0;
         for (Field field : orderDeclaredField) {
@@ -403,13 +409,20 @@ public class ExcelResolver implements HandlerMethodArgumentResolver {
             if (raw instanceof Class && ExcelRow.class.isAssignableFrom((Class<?>) raw)) {
                 Type[] args = parameterized.getActualTypeArguments();
                 if (args.length != 1 || !(args[0] instanceof Class)) {
-                    throw new ExcelException("ExcelRow 泛型声明不规范，应为 List<ExcelRow<业务对象>>");
+                    throw new ExcelException("ExcelRow 泛型声明不规范：应为 List<ExcelRow<业务对象>>（实际："
+                            + actualType.getTypeName() + "）");
                 }
                 return new BindingTarget((Class<?>) args[0], true);
             }
         }
+        // 原始写法 List<ExcelRow>（内层未带业务泛型）：若当普通行类型处理，单元格会被绑进包装对象本身
+        if (actualType instanceof Class && ExcelRow.class.isAssignableFrom((Class<?>) actualType)) {
+            throw new ExcelException("ExcelRow 未带业务对象泛型：应为 List<ExcelRow<业务对象>>，"
+                    + "当前声明会把单元格写进包装对象本身（data/rowNum 字段）");
+        }
         if (!(actualType instanceof Class)) {
-            throw new ExcelException("业务数据类型声明不规范，应为 List<业务对象> 或 List<ExcelRow<业务对象>>");
+            throw new ExcelException("业务数据类型声明不规范：应为 List<业务对象> 或 List<ExcelRow<业务对象>>（实际："
+                    + (actualType == null ? "原始 List，未声明泛型" : actualType.getTypeName()) + "）");
         }
         return new BindingTarget((Class<?>) actualType, false);
     }
