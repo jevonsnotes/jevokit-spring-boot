@@ -27,7 +27,7 @@ Table of Contents
 
 # jevokit-spring-boot
 
-![Release](https://img.shields.io/badge/release-v2.7.3.0--SNAPSHOT-blue.svg)
+![Release](https://img.shields.io/badge/release-v2.7.3.1-blue.svg)
 ![JDK](https://img.shields.io/badge/jdk-8+-green.svg)
 ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-2.7.18-6DB33F.svg)
 
