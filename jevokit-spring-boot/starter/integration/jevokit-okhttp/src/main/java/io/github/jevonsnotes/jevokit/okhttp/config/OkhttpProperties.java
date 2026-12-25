@@ -2,6 +2,7 @@ package io.github.jevonsnotes.jevokit.okhttp.config;
 
 import cn.hutool.core.util.StrUtil;
 import lombok.Data;
+import lombok.ToString;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import io.github.jevonsnotes.jevokit.core.util.CollectionUtil;
 
@@ -34,7 +35,15 @@ public class OkhttpProperties {
      */
     private Long keepAliveDuration = 300L;
     private List<String> proxyHosts = CollectionUtil.toList("127.0.0.1:8088");
+    /**
+     * 代理认证用户名（@ToString.Exclude：凭据不进 @Data 生成的 toString，防意外落日志外泄）
+     */
+    @ToString.Exclude
     private String proxyUsername = StrUtil.EMPTY;
+    /**
+     * 代理认证密码（@ToString.Exclude：凭据不进 @Data 生成的 toString，防意外落日志外泄）
+     */
+    @ToString.Exclude
     private String proxyPassword = StrUtil.EMPTY;
     private List<String> proxyIgnores = new ArrayList<>();
     private ProxyMode proxyMode = ProxyMode.manual;
