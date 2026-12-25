@@ -42,3 +42,8 @@
 2. **惰性缓存一律 `computeIfAbsent`**，禁手写双检锁——包括"看起来没并发"的场景（今天没并发 ≠ 明天没并发，且半截 DCL 恰好在单线程下最像对的）。
 3. **测试视角**：并发/竞态类修复的回归用例必须是并发用例，单线程断言只证功能面；反过来，单测出现"莫名不抛/莫名通过"时，先怀疑共享静态状态被偷换（BUG-6 的发现路径即此）。
 4. 评审特征速查：见到 `static` 非 final 字段 + 构造器赋值 → 跨实例轴质询；见到 `if (!cache.containsKey(...))` + `synchronized` 手写组合 → 时间轴质询。
+
+## 追加实例：jevokit-okhttp 代理缓存（2026-12-25，eng-1）
+
+- **现象**：`JevokitOkhttpConfiguration` 用 `public static` 可变集合（`PROXY_CACHE` ArrayList / `PROXY_CACHE_URI` HashMap）作进程级代理表——本条两轴的合体，还多出第三维**公开面**：public 引用使任意代码可直接篡改全进程出站代理路由（改指向恶意代理即劫持流量）；HashMap 并发读写不安全，EventListener 原地 remove 与 select 遍历竞态；另伴 `resetProxies` 的 `addAll` 重建累加问题（并发重建在旧表上堆积重复代理）。安全审计判定的核心正是"公开可变"：跨实例轴里**可见性最广**的形态。
+- **处置**：不可变快照 + 原子替换——`private static volatile List<Proxy> proxySnapshot`（volatile 引用整体替换）、uri 级 `ConcurrentHashMap` 存不可变列表；剔除=复制新列表→remove→`unmodifiableList`→替换引用；重建=按配置整表替换（永不累加）。与修复要点第 1/2 条同构（共享状态要么锁定、要么不可变+原子替换），新增一条评审特征：**`public static` 可变集合 = 给全进程埋雷**，静态共享面只暴露不可变视图。回归锚点 `JevokitOkhttpProxySnapshotTest`（快照不可变、重建替换非累加、all/uri 两级"剔除→再重建"循环、公开字段移除反射锚定）。

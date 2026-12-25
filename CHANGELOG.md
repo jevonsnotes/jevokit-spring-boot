@@ -25,6 +25,8 @@
 
 - **jevokit-api `JSecureUploadGuard` 在 actuator 环境下双映射 NoUnique 启动失败（3.5.3.0 引入）**：上传裸奔检测防线按具体类型 `RequestMappingHandlerMapping` 注入 ObjectProvider 并在启动尾期 `ifAvailable`——actuator 环境下 `controllerEndpointHandlerMapping` 亦为该类型子类，双命中抛 `NoUniqueBeanDefinitionException`。修复为注入 BeanFactory 按**标准 bean 名** `requestMappingHandlerMapping` 精确获取（子类 bean 不再参与匹配；无 Web 环境该名不存在时跳过，原语义保留）。该问题在 3.5.3.0/3.5.3.1 期间被 desHelper 循环环遮挡未暴露，环修复（3.5.3.2）后启动前进至此处才显现。回归：双同类型映射 bean 并存场景按名取、防线检出能力不降（模块 171 用例）
 
+- **jevokit-okhttp 代理缓存共享可变静态集合的安全缺陷**：`JevokitOkhttpConfiguration` 用 **public static 可变集合**缓存代理表（`PROXY_CACHE` ArrayList / `PROXY_CACHE_URI` HashMap）——公开可变引用可被任意代码篡改进程级代理路由（改指向恶意代理即劫持全部出站流量），且 HashMap 并发读写不安全、EventListener 原地 remove 与 select 遍历存在竞态。改为**不可变快照**：`private static volatile List<Proxy> proxySnapshot`（volatile 引用整体替换）+ `private static final ConcurrentHashMap` 存 uri 级不可变列表，select 返回不可变列表、忽略名单直连返回 `Collections.singletonList(NO_PROXY)`；剔除=复制新列表→remove→`unmodifiableList`→替换引用，重建=按配置**整表替换**（顺带修复旧 `resetProxies` 的 `addAll` 累加问题：并发重建会在旧表上堆积重复代理）。行为变化：剔除排空后下次 select 自动按配置重建（旧语义为"剔除后不恢复、重启才重建"，已剔除代理在排空重建后会重新参与）；装配接口与正常请求路径对外行为不变，信任所有证书的取舍保持不动（类注释声明的有意取舍）。回归：新增 `JevokitOkhttpProxySnapshotTest`（快照不可变、重建整体替换不累加、all/uri 两级"剔除→再重建"循环、公开可篡改字段移除锚定），模块 48 用例全绿
+
 ## [3.5.3.3] — 2026-11-11
 
 ## [3.5.3.2] — 2026-11-11

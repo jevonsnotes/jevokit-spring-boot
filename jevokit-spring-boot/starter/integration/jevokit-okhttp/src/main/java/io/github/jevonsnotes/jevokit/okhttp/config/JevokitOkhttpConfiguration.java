@@ -15,7 +15,6 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.context.annotation.Primary;
-import io.github.jevonsnotes.jevokit.core.util.CollectionUtil;
 import io.github.jevonsnotes.jevokit.okhttp.interceptor.CustomOkhttpConfiguration;
 import io.github.jevonsnotes.jevokit.okhttp.util.OkHttpUtil;
 
@@ -30,10 +29,12 @@ import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
  /**
  * okhttp 自动装配：构建直连/代理双客户端 + 连接池 + OkHttpUtil 门面 Bean。
@@ -45,8 +46,10 @@ import java.util.concurrent.TimeUnit;
  * <ul>
  *   <li>两客户端共享同一 createBasicBuilder 基座（超时/连接池/SSL/禁重试），代理客户端额外挂
  *       ProxySelector——always 模式由此实现"代理不可用自动切换下一个"（connectFailed 时从缓存剔除）；</li>
- *   <li>代理缓存 PROXY_CACHE / PROXY_CACHE_URI 为 static 可变集合：进程级共享、uri 级隔离
- *       （CheckLevel），剔除后无恢复逻辑，重启才重建——多实例部署时各进程独立熔断；</li>
+ *   <li>代理缓存以 static 不可变快照共享：CheckLevel=all 用 volatile 引用整体替换的全局快照
+ *       （proxySnapshot），CheckLevel=uri 用 ConcurrentHashMap 按 uri 存放不可变列表
+ *       （uriProxySnapshots）；连接失败剔除 = 复制新列表剔除后整体替换引用（不原地修改），
+ *       快照排空后下次 select 自动按配置整体重建（不累加），多实例部署时各进程独立；</li>
  *   <li>信任所有证书（X509TrustManager 空实现 + hostnameVerifier 恒真）：为兼容自签内网代理的
  *       有意取舍，等于放弃服务端身份校验，仅宜在受控网络使用。</li>
  * </ul>
@@ -56,8 +59,11 @@ import java.util.concurrent.TimeUnit;
 @Configuration
 //@EnableConfigurationProperties(OkhttpProperties.class)
 public class JevokitOkhttpConfiguration {
-    public static final Map<URI,List<Proxy>> PROXY_CACHE_URI = new HashMap<>();
-    public static final List<Proxy> PROXY_CACHE = new ArrayList<>();
+    /** 全局代理不可变快照（CheckLevel=all 时用），volatile 引用整体替换，列表本身不可变 */
+    private static volatile List<Proxy> proxySnapshot = Collections.emptyList();
+
+    /** URI 级代理不可变快照（CheckLevel=uri 时用），值为不可变列表，剔除/重建均整表替换 */
+    private static final Map<URI, List<Proxy>> uriProxySnapshots = new ConcurrentHashMap<>();
     @Lazy
     @Autowired
     private OkhttpProperties properties;
@@ -169,21 +175,26 @@ public class JevokitOkhttpConfiguration {
                 .hostnameVerifier((hostname, session) -> true)
                 .eventListener(new EventListener() {
                     /**
-                    * EventListener 覆写：代理连接失败时按 CheckLevel 从缓存剔除该代理（uri 级或全局）。
+                    * EventListener 覆写：代理连接失败时按 CheckLevel 从快照剔除该代理（uri 级或全局）。
+                    * 不可变快照不原地修改：复制新列表剔除后整体替换引用（all 级替换 volatile 字段，
+                    * uri 级 put 回 ConcurrentHashMap），并发读写安全。
                     */
                     @Override
                     public void connectFailed(@NotNull Call call, @NotNull InetSocketAddress inetSocketAddress, @NotNull Proxy proxy, @Nullable Protocol protocol, @NotNull IOException ioe) {
                         URI target = call.request().url().uri();
                         if(properties.getProxyCheckLevel().equals(OkhttpProperties.CheckLevel.all)){
                             log.error("connect failed [{}], remove the proxy [{}] from the proxy-cache, target [{}]", ioe, proxy, target, ioe);
-                            PROXY_CACHE.remove(proxy);
+                            List<Proxy> current = proxySnapshot;
+                            List<Proxy> updated = new ArrayList<>(current);
+                            updated.remove(proxy);
+                            proxySnapshot = Collections.unmodifiableList(updated);
                         } else {
-                            List<Proxy> proxies = PROXY_CACHE_URI.get(target);
-                            if(CollectionUtil.isNotEmpty(proxies)){
-
+                            List<Proxy> current = uriProxySnapshots.get(target);
+                            if(current != null && !current.isEmpty()){
                                 log.error("connect failed [{}], remove the proxy [{}] from the proxy-cache for uri [{}]", ioe, proxy, target, ioe);
-                                proxies.remove(proxy);
-
+                                List<Proxy> updated = new ArrayList<>(current);
+                                updated.remove(proxy);
+                                uriProxySnapshots.put(target, Collections.unmodifiableList(updated));
                             }
                         }
                     }
@@ -191,18 +202,21 @@ public class JevokitOkhttpConfiguration {
                 // 设置代理
                 .proxySelector(new ProxySelector() {
                     /**
-                    * ProxySelector 覆写：忽略名单直连；缓存命中返回；耗尽则重建代理表。
+                    * ProxySelector 覆写：忽略名单直连（不可变单元素列表）；快照命中直接返回；
+                    * 快照为空则按配置整体重建。
                     */
                     @Override
                     public List<Proxy> select(URI uri) {
-                        boolean proxyIgnored = isProxyIgnored(uri.getHost());
-                        List<Proxy> proxies;
-                        if(proxyIgnored){
-                            proxies = CollectionUtil.toList(Proxy.NO_PROXY);
-                        } else {
-                            proxies = getProxyFromCache(uri);
+                        if(isProxyIgnored(uri.getHost())){
+                            return Collections.singletonList(Proxy.NO_PROXY);
                         }
-                        return CollectionUtil.isEmpty(proxies) ? resetProxies(uri) : proxies;
+                        boolean checkAll = OkhttpProperties.CheckLevel.all.equals(properties.getProxyCheckLevel());
+                        List<Proxy> cached = checkAll ? proxySnapshot : uriProxySnapshots.get(uri);
+                        if(cached != null && !cached.isEmpty()){
+                            return cached;
+                        }
+                        // 缓存为空，按配置重建（整体替换，不累加）
+                        return refreshFromConfig(uri, checkAll);
                     }
 
                     /**
@@ -299,37 +313,29 @@ public class JevokitOkhttpConfiguration {
         return isIgnore;
     }
     /**
-    * 按 CheckLevel 从进程级/uri 级缓存取可用代理表。
+    * 从配置重建代理快照（不可变列表）并整体替换缓存引用。
+    * 调用方：ProxySelector.select()（快照为空时）——整体替换而非累加，重复重建不堆积重复代理。
+    * @param uri 目标 uri（uri 级快照键；all 级忽略）
+    * @param checkAll true=替换全局 volatile 快照；false=写回 uri 级 ConcurrentHashMap
+    * @return 重建后的不可变代理列表
     */
-    private List<Proxy> getProxyFromCache(URI uri) {
-        if(properties.getProxyCheckLevel().equals(OkhttpProperties.CheckLevel.all)){
-            if(CollectionUtil.isNotEmpty(PROXY_CACHE)){
-                return PROXY_CACHE;
-            }
-        } else {
-            if(CollectionUtil.isNotEmpty(PROXY_CACHE_URI.get(uri))){
-                return PROXY_CACHE_URI.get(uri);
-            }
-        }
-        return null;
-    }
+    private List<Proxy> refreshFromConfig(URI uri, boolean checkAll) {
+        List<Proxy> proxies = properties.getProxyHosts().stream()
+                .filter(StrUtil::isNotBlank)
+                .map(String::trim)
+                .map(s -> s.split(":"))
+                .filter(a -> a.length == 2)
+                .map(a -> new Proxy(Proxy.Type.HTTP,
+                        new InetSocketAddress(a[0], Integer.parseInt(a[1]))))
+                .collect(Collectors.toList());
 
-    /**
-    * 从配置重建代理表并写回缓存（剔除耗尽后的恢复路径，仅重建时触发）。
-    */
-    private List<Proxy> resetProxies(URI uri){
-        List<Proxy> proxies = new ArrayList<>();
-        properties.getProxyHosts().forEach(proxy ->{
-            String[] hostAndPort = StrUtil.trimToEmpty(proxy).split(":");
-            if(hostAndPort.length == 2){
-                proxies.add(new Proxy(Proxy.Type.HTTP, new InetSocketAddress(hostAndPort[0], Integer.parseInt(hostAndPort[1]))));
-            }
-        });
-        if(properties.getProxyCheckLevel().equals(OkhttpProperties.CheckLevel.all)){
-            PROXY_CACHE.addAll(proxies);
+        List<Proxy> snapshot = Collections.unmodifiableList(new ArrayList<>(proxies));
+
+        if (checkAll) {
+            proxySnapshot = snapshot;
         } else {
-            PROXY_CACHE_URI.put(uri,proxies);
+            uriProxySnapshots.put(uri, snapshot);
         }
-        return proxies;
+        return snapshot;
     }
 }
