@@ -4,6 +4,8 @@
 
 ## [未发布]
 
+## [2.7.3.1] — 2026-12-25
+
 ### 新增
 
 - **`@Excel` 声明式上传防护（大小上限 / 扩展名白名单，默认关闭；与 3.5.x 同源）**：新增 `maxSize`（Spring DataSize 语法，如 `"5MB"` / `"512KB"` / 纯数字按字节）与 `accept`（允许的扩展名，忽略大小写）两个注解参数，任一非空即在**解析前**按 `ExcelUploadGuard` 做三层校验（扩展名 / MIME / 大小），不合规抛 `ExcelException`（`maxSize` 配置非法直接报错、不静默忽略）；均不配置 = 行为与之前一致。`ExcelUploadGuard` 保留为可独立调用的工具（非 `@Excel` 流程、自定义 MIME 白名单）；`@Excel` 流程的解析早于 Controller 方法体，方法体内调用已晚，故推荐声明式。sample 的 `/excel/importExcelGuarded` 已改为声明式（`@Excel(maxSize = "5MB", accept = "xlsx")`），E2E 覆盖放行/三类拒绝/默认关闭
